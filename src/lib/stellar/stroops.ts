@@ -29,6 +29,61 @@ export type StroopParseResult =
   | { ok: true; stroops: bigint }
   | { ok: false; code: StroopParseErrorCode };
 
+export type RemainingBudgetStatus = "available" | "at_limit" | "over_limit";
+
+export type RemainingStroopBudget = {
+  remainingStroops: bigint;
+  status: RemainingBudgetStatus;
+};
+
+export type RemainingCountBudget = {
+  remaining: number;
+  status: RemainingBudgetStatus;
+};
+
+export function remainingStroopBudget(
+  limitStroops: bigint,
+  usedStroops: bigint,
+): RemainingStroopBudget {
+  if (limitStroops < 0n || usedStroops < 0n) {
+    throw new RangeError("Budget limits and usage must be non-negative.");
+  }
+
+  if (usedStroops > limitStroops) {
+    return { remainingStroops: 0n, status: "over_limit" };
+  }
+
+  const remainingStroops = limitStroops - usedStroops;
+  return {
+    remainingStroops,
+    status: remainingStroops === 0n ? "at_limit" : "available",
+  };
+}
+
+export function remainingCountBudget(
+  limit: number,
+  used: number,
+): RemainingCountBudget {
+  if (
+    !Number.isInteger(limit) ||
+    !Number.isInteger(used) ||
+    limit < 0 ||
+    used < 0
+  ) {
+    throw new RangeError("Budget limits and usage must be non-negative integers.");
+  }
+
+  if (used > limit) {
+    return { remaining: 0, status: "over_limit" };
+  }
+
+  const remaining = limit - used;
+  return {
+    remaining,
+    status: remaining === 0 ? "at_limit" : "available",
+  };
+}
+
 /** Optional sign, digits, optional fraction, optional exponent. */
 const DECIMAL_PATTERN = /^([+-])?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/u;
 

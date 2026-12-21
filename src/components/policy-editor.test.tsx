@@ -40,8 +40,10 @@ vi.mock("@/lib/auth/use-auth-session", () => ({
 
 // Mock React state so the component can be driven without a DOM.
 let hookIndex = 0;
+let refIndex = 0;
 const states: unknown[] = [];
 const setters: Array<(value: unknown) => void> = [];
+const refs: Array<{ current: unknown }> = [];
 let mockEffectCb: (() => void) | null = null;
 
 vi.mock("react", async () => {
@@ -67,6 +69,14 @@ vi.mock("react", async () => {
     },
     useEffect: (effect: () => void) => {
       mockEffectCb = effect;
+    },
+    useRef: (initialValue: unknown) => {
+      const currentIndex = refIndex;
+      refIndex += 1;
+      if (refs.length <= currentIndex) {
+        refs.push({ current: initialValue });
+      }
+      return refs[currentIndex];
     },
     useCallback: (fn: unknown) => fn,
   };
@@ -143,6 +153,7 @@ type Tree = { props?: Record<string, unknown> };
 
 function renderEditor() {
   hookIndex = 0;
+  refIndex = 0;
   return PolicyEditor({
     networkMatches: true,
     networkFingerprint: "testnet",
@@ -209,8 +220,10 @@ const getGate = () => states[VALIDATION_GATE_INDEX] as PolicyValidationGate;
 describe("PolicyEditor activation gate", () => {
   beforeEach(() => {
     hookIndex = 0;
+    refIndex = 0;
     states.length = 0;
     setters.length = 0;
+    refs.length = 0;
     mockEffectCb = null;
     fetchMock.mockReset();
   });
