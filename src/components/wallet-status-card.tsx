@@ -7,31 +7,9 @@ import { Check, Copy, RefreshCw, Wallet } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { resolveWalletCardState, type WalletCardState } from "@/lib/auth/session-wallet";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
+import { useWalletReconciliation } from "@/lib/auth/use-wallet-reconciliation";
 import { truncateMiddle } from "@/lib/utils/format";
 import { cn } from "@/lib/utils/cn";
-
-type WalletData = {
-  configured: boolean;
-  userId?: string;
-  source?: "external";
-  provider?: string;
-  publicKey?: string;
-  balance?: string;
-  message?: string;
-  error?: string;
-  network?: string;
-};
-
-/** Read the account currently selected in Freighter without prompting for access. */
-async function readConnectedAccount(): Promise<string | null> {
-  try {
-    const { getAddress } = await import("@stellar/freighter-api");
-    const result = await getAddress();
-    return result.address ? result.address : null;
-  } catch {
-    return null;
-  }
-}
 
 const STATUS_MESSAGES: Record<WalletCardState["status"], string> = {
   signed_out: "Signed out. Sign in with Freighter to bind your session wallet.",
@@ -48,12 +26,14 @@ export function WalletActionsPanel({
   onPay,
   onEditPolicy,
   onRevoke,
+  onSignIn,
 }: {
   state: WalletCardState;
   revoking?: boolean;
   onPay?: () => void;
   onEditPolicy?: () => void;
   onRevoke?: () => void;
+  onSignIn?: () => void;
 }) {
   const tone =
     state.status === "mismatch"
@@ -67,8 +47,9 @@ export function WalletActionsPanel({
       <p role={state.status === "mismatch" ? "alert" : undefined} className={cn("rounded-xl border px-4 py-3 text-sm", tone)}>
         {STATUS_MESSAGES[state.status]}
         {state.status === "mismatch" && state.connectedAccount && state.sessionWallet ? (
-          <span className="mt-1 block font-mono text-xs">
-            Connected {truncateMiddle(state.connectedAccount, 6, 6)} · Session {truncateMiddle(state.sessionWallet, 6, 6)}
+          <span className="mt-1 block font-mono text-xs" data-testid="wallet-account-mismatch">
+            Linked wallet {truncateMiddle(state.sessionWallet, 6, 6)} · Detected account{" "}
+            {truncateMiddle(state.connectedAccount, 6, 6)}
           </span>
         ) : null}
       </p>
@@ -79,6 +60,11 @@ export function WalletActionsPanel({
         <Button size="sm" variant="outline" data-action="policy" onClick={onEditPolicy} disabled={!state.canEditPolicy}>
           Edit policy
         </Button>
+        {state.status === "mismatch" && onSignIn ? (
+          <Button size="sm" variant="outline" data-action="sign-in" onClick={onSignIn}>
+            Return to sign in
+          </Button>
+        ) : null}
         {state.status !== "signed_out" ? (
           <Button size="sm" variant="danger" data-action="revoke" onClick={onRevoke} disabled={revoking}>
             {revoking ? "Revoking…" : "Revoke wallet"}
@@ -99,58 +85,32 @@ export function WalletStatusCard({
 }) {
   const router = useRouter();
   const session = useAuthSession();
-  const [detectedAccount, setDetectedAccount] = useState<string | null>(null);
   const [revoked, setRevoked] = useState(false);
   const [revoking, setRevoking] = useState(false);
-  const [data, setData] = useState<WalletData | null>(null);
-  const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
   const copyResetTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const reconciliation = useWalletReconciliation({
+    linkedAccount: session.wallet,
+    detectedAccount: connectedAccountOverride,
+  });
+  const data = reconciliation.balance?.data ?? null;
+  const loading = reconciliation.loading;
+
   useEffect(() => {
-    let isActive = true;
-
-    const loadWallet = async () => {
-      setLoading(true);
-      try {
-        const response = await fetch("/api/stellar/balance");
-        const payload = (await response.json()) as WalletData;
-        if (isActive) {
-          setData(payload);
-        }
-      } catch {
-        if (isActive) {
-          setData(null);
-        }
-      } finally {
-        if (isActive) {
-          setLoading(false);
-        }
-      }
-    };
-
-    void loadWallet();
-
-    if (connectedAccountOverride === undefined) {
-      void readConnectedAccount().then((account) => {
-        if (isActive) setDetectedAccount(account);
-      });
-    }
-
     return () => {
-      isActive = false;
       if (copyResetTimeout.current) {
         clearTimeout(copyResetTimeout.current);
       }
     };
-  }, [connectedAccountOverride]);
+  }, []);
 
   const walletState = resolveWalletCardState({
     authenticated: session.authenticated,
     revoked,
     role: session.role,
     sessionWallet: session.wallet,
-    connectedAccount: connectedAccountOverride === undefined ? detectedAccount : connectedAccountOverride,
+    connectedAccount: reconciliation.detectedAccount,
   });
 
   async function handleRevoke() {
@@ -159,25 +119,14 @@ export function WalletStatusCard({
       const response = await fetch("/api/auth/wallet/revoke", { method: "DELETE" });
       if (response.ok) {
         setRevoked(true);
-        setData(null);
-        setDetectedAccount(null);
       }
     } finally {
       setRevoking(false);
     }
   }
 
-  async function handleRefresh() {
-    setLoading(true);
-    try {
-      const response = await fetch("/api/stellar/balance");
-      const payload = (await response.json()) as WalletData;
-      setData(payload);
-    } catch {
-      setData(null);
-    } finally {
-      setLoading(false);
-    }
+  function handleRefresh() {
+    void reconciliation.refresh();
   }
 
   async function copyPublicKey() {
@@ -274,7 +223,13 @@ export function WalletStatusCard({
         </div>
       ) : (
         <p className="rounded-xl border border-amber-500/20 bg-amber-500/5 px-4 py-3 text-sm text-amber-200/90">
-          {data?.error ?? data?.message ?? "No wallet linked. Sign in with Freighter to bind your session wallet."}
+          {reconciliation.status === "checking"
+            ? "Checking the connected Freighter account…"
+            : reconciliation.status === "mismatch"
+              ? "The detected Freighter account does not match the linked wallet. Wallet actions are disabled."
+              : reconciliation.status === "unavailable"
+                ? (reconciliation.error ?? "The connected Freighter account is unavailable.")
+                : (data?.error ?? data?.message ?? "No wallet linked. Sign in with Freighter to bind your session wallet.")}
         </p>
       )}
 
@@ -284,6 +239,7 @@ export function WalletStatusCard({
         onPay={() => router.push("/console")}
         onEditPolicy={() => router.push("/settings?tab=policies")}
         onRevoke={() => void handleRevoke()}
+        onSignIn={() => router.push("/login")}
       />
     </div>
   );

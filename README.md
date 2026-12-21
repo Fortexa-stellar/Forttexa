@@ -391,6 +391,16 @@ Run the standalone demo runner (prints expected vs actual for every seeded scena
 npm run demo:scenarios
 ```
 
+### Offline policy export comparison
+
+Compare two exported policy files against the seeded scenarios without a database, network, or wallet. The comparison uses the shared export parser, seeded scenario cases, and simulation engine with a documented fixed clock (`2026-01-15T12:00:00.000Z`) and usage snapshot (`spentXLM=42`, `toolCalls=2`).
+
+```bash
+npm run policy:compare -- --baseline baseline-export.json --candidate candidate-export.json --json --fail-on-change
+```
+
+Options: `--json` prints only the deterministic JSON report (scenario IDs, before/after outcomes, changed rule codes, and changed policy rule fields); `--fail-on-change` exits `1` when any scenario decision changes. Exit codes: `0` success/no change, `1` decision change with `--fail-on-change`, `2` input error. Output never includes file contents or wallet details.
+
 ### Env example duplicate check
 
 `npm run check:env-duplicates` reads `.env.example`, skips blank lines and full-line comments, and exits non-zero when a variable name is assigned more than once. The report lists each duplicate key with its line numbers. CI runs the same command.

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Loader2,
   Sparkles,
@@ -21,6 +21,13 @@ import { Input } from "@/components/ui/input";
 import { Stepper } from "@/components/ui/stepper";
 import { signFreighterXdr, type FreighterSignErrorCode } from "@/lib/auth/freighter";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
+import {
+  createActiveQuoteBuild,
+  formatRemainingQuoteTime,
+  isQuoteExpired,
+  remainingQuoteMs,
+  type ActiveQuoteBuild,
+} from "@/lib/stellar/quote-expiry";
 import { demoScenarios } from "@/lib/scenarios/seed";
 import type { AgentAction } from "@/lib/types/domain";
 import { cn } from "@/lib/utils/cn";
@@ -97,15 +104,18 @@ export function DecisionConsole() {
   const [executeAmount, setExecuteAmount] = useState("");
   const [decisionData, setDecisionData] = useState<DecisionApiResponse | null>(null);
   const [authorizedAuditEntryId, setAuthorizedAuditEntryId] = useState<string | null>(null);
-  const [paymentBuildAuthorization, setPaymentBuildAuthorization] = useState<string | null>(null);
-  const [paymentQuoteExpiresAt, setPaymentQuoteExpiresAt] = useState<string | null>(null);
+  const [activeBuild, setActiveBuild] = useState<ActiveQuoteBuild | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [lastTxExplorerUrl, setLastTxExplorerUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
-  const [unsignedXdr, setUnsignedXdr] = useState("");
   const [signedXdrInput, setSignedXdrInput] = useState("");
-  const [sourcePublicKey, setSourcePublicKey] = useState("");
-  const [networkPassphrase, setNetworkPassphrase] = useState("TESTNET");
+  const activeBuildRef = useRef<ActiveQuoteBuild | null>(null);
+  const buildGenerationRef = useRef(0);
+  const unsignedXdr = activeBuild?.xdr ?? "";
+  const sourcePublicKey = activeBuild?.sourcePublicKey ?? "";
+  const quoteExpired = activeBuild ? isQuoteExpired(activeBuild.expiresAtMs, nowMs) : false;
+  const quoteRemainingMs = activeBuild ? remainingQuoteMs(activeBuild.expiresAtMs, nowMs) : 0;
   const [agentGoal, setAgentGoal] = useState("Find safe market data provider and pay for premium query results.");
   const [agentContext, setAgentContext] = useState("Need reliable source with low risk and clear policy-compliant endpoint.");
   const [generatedAction, setGeneratedAction] = useState<AgentAction | null>(null);
@@ -144,12 +154,28 @@ export function DecisionConsole() {
     }
   }, [step, evaluatedAmount, executeAmount]);
 
-  function resetPreparedXdr() {
-    setPaymentBuildAuthorization(null);
-    setPaymentQuoteExpiresAt(null);
-    setUnsignedXdr("");
+  useEffect(() => {
+    if (!activeBuild || quoteExpired) return;
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [activeBuild, quoteExpired]);
+
+  useEffect(() => {
+    if (!activeBuild || !quoteExpired) return;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- drop a signature once its quote expires
     setSignedXdrInput("");
-    setSourcePublicKey("");
+  }, [activeBuild, quoteExpired]);
+
+  function resetPreparedXdr() {
+    buildGenerationRef.current += 1;
+    activeBuildRef.current = null;
+    setActiveBuild(null);
+    setSignedXdrInput("");
+    setMessage(null);
+    setPreparingXdr(false);
+    setLoading(false);
     setSignError(null);
     setSubmitErrorDetails(null);
   }
@@ -313,12 +339,14 @@ export function DecisionConsole() {
       return;
     }
 
-    setPreparingXdr(true);
     setMessage(null);
     resetPreparedXdr();
+    const generation = buildGenerationRef.current;
+    setPreparingXdr(true);
 
     try {
       const balanceResponse = await fetch("/api/stellar/balance");
+      if (generation !== buildGenerationRef.current) return;
       const balancePayload = (await balanceResponse.json()) as BalanceApiResponse;
 
       if (!balanceResponse.ok || balancePayload.error) {
@@ -343,6 +371,7 @@ export function DecisionConsole() {
           network: "testnet",
         }),
       });
+      if (generation !== buildGenerationRef.current) return;
 
       const buildPayload = (await buildResponse.json()) as BuildPaymentResponse;
       if (!buildResponse.ok || buildPayload.error || !buildPayload.xdr ||
@@ -352,35 +381,70 @@ export function DecisionConsole() {
         return;
       }
 
-      setUnsignedXdr(buildPayload.xdr);
-      setPaymentBuildAuthorization(buildPayload.buildAuthorization);
-      setPaymentQuoteExpiresAt(buildPayload.quoteExpiresAt);
+      const nextBuild = createActiveQuoteBuild({
+        id: generation,
+        decisionId: buildPayload.decisionId,
+        xdr: buildPayload.xdr,
+        sourcePublicKey: buildPayload.sourcePublicKey ?? balancePayload.publicKey ?? "",
+        networkPassphrase: buildPayload.networkPassphrase ?? "TESTNET",
+        quoteExpiresAt: buildPayload.quoteExpiresAt,
+        buildAuthorization: buildPayload.buildAuthorization,
+        destination: normalizedDestination,
+        amountXLM: amount.toFixed(7),
+      });
+      if (!nextBuild) {
+        setMessage("Build response did not include a valid quote expiry.");
+        return;
+      }
+      if (generation !== buildGenerationRef.current) return;
+
+      activeBuildRef.current = nextBuild;
+      setActiveBuild(nextBuild);
+      setNowMs(Date.now());
       setSignedXdrInput(buildPayload.xdr);
-      setSourcePublicKey(buildPayload.sourcePublicKey ?? balancePayload.publicKey ?? "");
-      setNetworkPassphrase(buildPayload.networkPassphrase ?? "TESTNET");
       setMessage(
         `XDR prepared: ${amount} XLM → ${truncateMiddle(normalizedDestination, 8, 8)}. Click Sign & submit.`
       );
       pushToast("success", `${amount} XLM payment ready to sign.`);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Payment preparation failed.");
+      if (generation === buildGenerationRef.current) {
+        setMessage(error instanceof Error ? error.message : "Payment preparation failed.");
+      }
     } finally {
-      setPreparingXdr(false);
+      if (generation === buildGenerationRef.current) {
+        setPreparingXdr(false);
+      }
     }
   }
 
   async function signWithFreighter() {
-    if (!ensureOperator() || !unsignedXdr) return;
+    const build = activeBuildRef.current;
+    if (!ensureOperator() || !build) return;
+
+    const startedAtMs = Date.now();
+    if (isQuoteExpired(build.expiresAtMs, startedAtMs)) {
+      setNowMs(startedAtMs);
+      setSignedXdrInput("");
+      setMessage("Payment quote expired. Rebuild the payment before signing.");
+      return;
+    }
+
+    const generation = buildGenerationRef.current;
     setLoading(true);
     setMessage(null);
     setSignError(null);
     setSubmitErrorDetails(null);
     try {
       const result = await signFreighterXdr({
-        unsignedXdr,
-        expectedNetworkPassphrase: networkPassphrase,
-        sourcePublicKey: sourcePublicKey || undefined,
+        unsignedXdr: build.xdr,
+        expectedNetworkPassphrase: build.networkPassphrase,
+        sourcePublicKey: build.sourcePublicKey || undefined,
       });
+
+      if (generation !== buildGenerationRef.current || activeBuildRef.current?.id !== build.id) {
+        // A newer build or a form edit superseded this signing request.
+        return;
+      }
 
       if (!result.ok) {
         setSignError({ code: result.code, message: result.message });
@@ -388,27 +452,53 @@ export function DecisionConsole() {
         return;
       }
 
+      // Recheck freshness after Freighter returns, before any submission.
+      const returnedAtMs = Date.now();
+      if (isQuoteExpired(build.expiresAtMs, returnedAtMs)) {
+        setNowMs(returnedAtMs);
+        setSignedXdrInput("");
+        setMessage("Payment quote expired while signing. Rebuild the payment and sign again.");
+        pushToast("error", "Payment quote expired while signing.");
+        return;
+      }
+
       setSignedXdrInput(result.signedXdr);
-      await submitSignedXdr(result.signedXdr);
+      await submitSignedXdr(result.signedXdr, build.id);
     } finally {
-      setLoading(false);
+      if (generation === buildGenerationRef.current) {
+        setLoading(false);
+      }
     }
   }
 
-  async function submitSignedXdr(signedXdrArg?: string) {
+  async function submitSignedXdr(signedXdrArg?: string, expectedBuildId?: number) {
     if (!ensureOperator()) return;
-    if (!authorizedAuditEntryId || !paymentQuoteExpiresAt || !paymentBuildAuthorization) {
+    const build = activeBuildRef.current;
+    if (!build) {
       setMessage("Build a payment from a current decision before submitting.");
+      return;
+    }
+    if (expectedBuildId !== undefined && build.id !== expectedBuildId) {
       return;
     }
     const signedXdr = (signedXdrArg ?? signedXdrInput).trim();
     if (!signedXdr) return;
 
-    if (unsignedXdr && signedXdr === unsignedXdr.trim()) {
+    if (build.xdr.trim() && signedXdr === build.xdr.trim()) {
       await signWithFreighter();
       return;
     }
 
+    // Recheck freshness before a manual signature is submitted.
+    const startedAtMs = Date.now();
+    if (isQuoteExpired(build.expiresAtMs, startedAtMs)) {
+      setNowMs(startedAtMs);
+      setSignedXdrInput("");
+      setMessage("Payment quote expired. Rebuild the payment before submitting.");
+      return;
+    }
+
+    const generation = buildGenerationRef.current;
     setLoading(true);
     setSubmitErrorDetails(null);
     try {
@@ -417,11 +507,16 @@ export function DecisionConsole() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           signedXdr,
-          decisionId: authorizedAuditEntryId,
-          quoteExpiresAt: paymentQuoteExpiresAt,
-          buildAuthorization: paymentBuildAuthorization,
+          decisionId: build.decisionId,
+          quoteExpiresAt: build.quoteExpiresAt,
+          buildAuthorization: build.buildAuthorization,
         }),
       });
+
+      if (generation !== buildGenerationRef.current || activeBuildRef.current?.id !== build.id) {
+        // Discard a response from a superseded build.
+        return;
+      }
 
       const submitPayload = (await submitResponse.json()) as {
         error?: string;
@@ -452,9 +547,13 @@ export function DecisionConsole() {
       setMessage(`Payment submitted: ${explorerUrl}`);
       pushToast("success", "Transaction submitted.");
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Submit failed.");
+      if (generation === buildGenerationRef.current) {
+        setMessage(error instanceof Error ? error.message : "Submit failed.");
+      }
     } finally {
-      setLoading(false);
+      if (generation === buildGenerationRef.current) {
+        setLoading(false);
+      }
     }
   }
 
@@ -719,13 +818,30 @@ export function DecisionConsole() {
               </div>
             </div>
 
-            {unsignedXdr ? (
-              <Alert className="border-emerald-500/25 bg-emerald-500/8">
-                <AlertTitle>XDR prepared</AlertTitle>
+            {activeBuild ? (
+              <Alert
+                className={
+                  quoteExpired
+                    ? "border-rose-500/30 bg-rose-500/10"
+                    : "border-emerald-500/25 bg-emerald-500/8"
+                }
+              >
+                <AlertTitle>{quoteExpired ? "Quote expired" : "XDR prepared"}</AlertTitle>
                 <AlertDescription>
-                  {sendAmount} XLM will be sent to{" "}
-                  <span className="font-mono">{truncateMiddle(destinationPreview, 10, 10)}</span>. Use{" "}
-                  <strong>Sign & submit</strong> to open Freighter.
+                  {quoteExpired ? (
+                    <span data-testid="quote-countdown" role="alert">
+                      Payment quote expired. Rebuild with the current form values before signing.
+                    </span>
+                  ) : (
+                    <>
+                      <span data-testid="quote-countdown">
+                        Quote expires in {formatRemainingQuoteTime(quoteRemainingMs)}.
+                      </span>{" "}
+                      {sendAmount} XLM will be sent to{" "}
+                      <span className="font-mono">{truncateMiddle(destinationPreview, 10, 10)}</span>. Use{" "}
+                      <strong>Sign & submit</strong> to open Freighter.
+                    </>
+                  )}
                 </AlertDescription>
               </Alert>
             ) : null}
@@ -739,7 +855,7 @@ export function DecisionConsole() {
                 <AlertDescription className="space-y-2 text-rose-100/90">
                   <p>{signError.message}</p>
                   <p className="text-xs text-rose-100/70">{SIGN_ERROR_HINTS[signError.code]}</p>
-                  {unsignedXdr ? (
+                  {unsignedXdr && !quoteExpired ? (
                     <p className="text-xs text-rose-100/60">
                       Prepared XDR is preserved — retry without rebuilding.
                     </p>
@@ -758,15 +874,31 @@ export function DecisionConsole() {
                 {preparingXdr ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : null}
                 {preparingXdr ? "Preparing XDR..." : "Prepare XDR"}
               </Button>
+              {activeBuild && quoteExpired ? (
+                <Button
+                  variant="outline"
+                  data-testid="rebuild-payment"
+                  onClick={prepareStellarPaymentXdr}
+                  disabled={writeDisabled || !decisionData || !destinationPreview || !executeAmount}
+                  className="w-full gap-2 sm:w-auto"
+                >
+                  <RefreshCcw aria-hidden="true" className="h-4 w-4" />
+                  Rebuild payment
+                </Button>
+              ) : null}
               {signError && unsignedXdr ? (
-                <Button onClick={signWithFreighter} disabled={writeDisabled} className="w-full gap-2 sm:w-auto">
+                <Button
+                  onClick={signWithFreighter}
+                  disabled={writeDisabled || quoteExpired}
+                  className="w-full gap-2 sm:w-auto"
+                >
                   {loading ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : <RefreshCcw aria-hidden="true" className="h-4 w-4" />}
                   Retry sign
                 </Button>
               ) : (
                 <Button
                   onClick={() => (signedXdrInput.trim() && signedXdrInput.trim() !== unsignedXdr.trim() ? submitSignedXdr() : signWithFreighter())}
-                  disabled={writeDisabled || (!signedXdrInput.trim() && !unsignedXdr)}
+                  disabled={writeDisabled || quoteExpired || (!signedXdrInput.trim() && !unsignedXdr)}
                   className="w-full gap-2 sm:w-auto"
                 >
                   {loading ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : null}
