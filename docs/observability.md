@@ -363,3 +363,39 @@ Reference fixtures live in scripts/fixtures/:
 | tampered-field.json | Entry with modified explanation (tamper detection) |
 | deleted-entry.json | Middle entry removed (gap detection) |
 | reordered-entries.json | Timestamps swapped to disguise reordering |
+
+---
+
+## Offline log summary for incident review
+
+Exported structured log lines (the JSON emitted by
+[`src/lib/observability/logger.ts`](../src/lib/observability/logger.ts)) can be
+summarized offline without sharing raw lines:
+
+```bash
+npm run ops:log-summary -- exported.log --window-minutes 60
+# or: cat exported.log | npm run ops:log-summary -- --format json
+```
+
+The summary streams a bounded number of records (`--max-records`, default
+10000), groups them by known event category, level and time window, counts
+malformed rows by reason, and emits only allowlisted aggregates — category,
+level, window start, status class and counts. Messages, routes, request/user
+identifiers and sensitive fields never appear in the output.
+
+Example input:
+
+```json
+{"ts":"2026-12-21T10:05:00.000Z","level":"warn","message":"Auth login rate limited","statusCode":429,"requestId":"req-1"}
+{"ts":"2026-12-21T10:20:00.000Z","level":"warn","message":"Auth login blocked by lockout","statusCode":403}
+not-json
+```
+
+Expected output:
+
+```text
+Log summary (60m windows)
+records: 3 read, 2 summarized, 1 malformed, 0 overflow
+malformed invalid-json: 1
+2026-12-21T10:00:00.000Z auth warn count=2 4xx=2
+```

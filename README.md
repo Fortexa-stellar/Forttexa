@@ -361,6 +361,8 @@ npm run test:watch
 npm run check:production-readiness
 npm run check:env-duplicates
 npm run demo:scenarios
+npm run scenarios:drift
+npm run ops:log-summary
 npm run db:migrate
 ```
 
@@ -389,6 +391,37 @@ Run the standalone demo runner (prints expected vs actual for every seeded scena
 
 ```bash
 npm run demo:scenarios
+```
+
+Check the catalog against the committed expectation baseline
+(`src/lib/scenarios/scenario-baseline.json`). The check is read-only by
+default, separates changed seed expectations from evaluation regressions, and
+reports added, missing and duplicate cases. Exit codes: `0` no drift, `1`
+drift, `2` usage/IO error.
+
+```bash
+npm run scenarios:drift
+npm run scenarios:drift -- --format json
+```
+
+Example output:
+
+```text
+Scenario expectation drift (baseline v1)
+added: 0
+missing: 0
+duplicates: 0
+missing expectations: 0
+changed expectations: 0
+evaluation regressions: 0
+unchanged: 12
+No drift.
+```
+
+After an intentional catalog change, regenerate the baseline explicitly:
+
+```bash
+npm run scenarios:drift -- --write-baseline
 ```
 
 ### Env example duplicate check
