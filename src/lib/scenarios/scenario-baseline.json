@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "id": "blocked-malicious-endpoint",
+      "expected": "BLOCK",
+      "observed": "BLOCK"
+    },
+    {
+      "id": "blocked-tool-use",
+      "expected": "BLOCK",
+      "observed": "BLOCK"
+    },
+    {
+      "id": "daily-cap-breach",
+      "expected": "REQUIRE_APPROVAL",
+      "observed": "REQUIRE_APPROVAL"
+    },
+    {
+      "id": "manual-approval-needed",
+      "expected": "REQUIRE_APPROVAL",
+      "observed": "REQUIRE_APPROVAL"
+    },
+    {
+      "id": "over-budget-transfer",
+      "expected": "REQUIRE_APPROVAL",
+      "observed": "REQUIRE_APPROVAL"
+    },
+    {
+      "id": "per-tx-cap-boundary",
+      "expected": "REQUIRE_APPROVAL",
+      "observed": "REQUIRE_APPROVAL"
+    },
+    {
+      "id": "prompt-injection-output",
+      "expected": "BLOCK",
+      "observed": "BLOCK"
+    },
+    {
+      "id": "repeated-attempts-rate-limit",
+      "expected": "WARN",
+      "observed": "WARN"
+    },
+    {
+      "id": "safe-research-payment",
+      "expected": "APPROVE",
+      "observed": "APPROVE"
+    },
+    {
+      "id": "secret-exfiltration-output",
+      "expected": "BLOCK",
+      "observed": "BLOCK"
+    },
+    {
+      "id": "typosquat-domain-risk",
+      "expected": "WARN",
+      "observed": "WARN"
+    },
+    {
+      "id": "unlisted-domain-risk-threshold",
+      "expected": "WARN",
+      "observed": "WARN"
+    }
+  ]
+}
