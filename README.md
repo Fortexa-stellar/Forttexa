@@ -572,6 +572,7 @@ or `signedXdr` strings.
 - Metrics endpoint: `GET /api/metrics` + Prometheus format
 - `/ops` dashboard shows:
   - allow / deny / rate-limit / submit-failure counters, read from the same in-process metrics snapshot that `GET /api/metrics` exports (zeroes when nothing has been recorded yet)
+  - per-second decision and submission rates for the last 15 polls, with counter resets and missed polls marked instead of averaged away
   - service health
   - total requests
   - error rate
