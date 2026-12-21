@@ -131,12 +131,17 @@ export function WalletStatusCard({
 
   async function copyPublicKey() {
     if (!data?.publicKey) return;
-    await navigator.clipboard.writeText(data.publicKey);
-    setCopied(true);
     if (copyResetTimeout.current) {
       clearTimeout(copyResetTimeout.current);
+      copyResetTimeout.current = null;
     }
-    copyResetTimeout.current = setTimeout(() => setCopied(false), 2000);
+    const result = await copyTextToClipboard(data.publicKey);
+    setCopyState(result);
+    // Success feedback is transient; a failure stays visible so the operator can
+    // copy the full address manually.
+    if (result === "copied") {
+      copyResetTimeout.current = setTimeout(() => setCopyState("idle"), 2000);
+    }
   }
   if (compact) {
     return (
@@ -187,32 +192,7 @@ export function WalletStatusCard({
 
       {data?.publicKey && walletState.status !== "signed_out" ? (
         <div className="grid gap-3 sm:grid-cols-2">
-          <div className="rounded-xl bg-[hsl(var(--muted)/0.4)] p-4">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-[10px] uppercase tracking-wider text-[hsl(var(--muted-foreground))]">Public key</p>
-              <button
-                type="button"
-                onClick={copyPublicKey}
-                aria-label={
-                  copied ? "Wallet public key copied" : "Copy wallet public key to clipboard"
-                }
-                className="inline-flex h-6 items-center gap-1 rounded-md border border-transparent px-2 text-[10px] font-medium uppercase tracking-wider text-[hsl(var(--muted-foreground))] transition-colors hover:border-[hsl(var(--border))] hover:bg-[hsl(var(--background))] hover:text-[hsl(var(--foreground))] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring))] focus-visible:ring-offset-2 focus-visible:ring-offset-[hsl(var(--background))]"
-              >
-                {copied ? (
-                  <>
-                    <Check className="h-3 w-3" aria-hidden="true" />
-                    Copied
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" aria-hidden="true" />
-                    Copy
-                  </>
-                )}
-              </button>
-            </div>
-            <p className="mt-1 font-mono text-xs">{truncateMiddle(data.publicKey, 14, 14)}</p>
-          </div>
+          <PublicKeyField publicKey={data.publicKey} copyState={copyState} onCopy={() => void copyPublicKey()} />
           <div className="rounded-xl bg-[hsl(var(--muted)/0.4)] p-4">
             <p className="text-[10px] uppercase tracking-wider text-[hsl(var(--muted-foreground))]">Balance</p>
             <p className="mt-1 text-xl font-semibold">{data.balance ?? "0"} <span className="text-sm font-normal">XLM</span></p>

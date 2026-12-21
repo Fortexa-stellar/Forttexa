@@ -160,19 +160,11 @@ type BlocklistFetchStatus = {
   error?: string;
 };
 
-/**
- * Fetch the blocklist and report whether the feed was reachable.
- * `fetchBlocklist` enforces its own timeout and rethrows fetch failures; on
- * failure we fall back to an empty list and report the degraded status.
- */
+/** Fetch the blocklist, retaining the last known list when its feed is unavailable. */
 async function fetchBlocklistWithTimeout(): Promise<{
   blocklist: string[];
   status: BlocklistFetchStatus;
 }> {
-  const { blocklistTimeoutMs } = getAnalyzerConfig();
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), blocklistTimeoutMs);
-
   try {
     const blocklist = await fetchBlocklist();
     clearTimeout(timeoutId);
@@ -199,15 +191,12 @@ async function fetchBlocklistWithTimeout(): Promise<{
         error: health.lastError || "Blocklist fetch failed",
       },
     };
-  } finally {
-    clearTimeout(timeoutId);
   }
 }
 
 export async function evaluateSecurity(
   action: AgentAction,
 ): Promise<SecurityEvaluation> {
-  const config = getAnalyzerConfig();
   const analyzerStatus: AnalyzerStatus = {
     blocklistStatus: "success",
     isDegraded: false,
@@ -232,7 +221,7 @@ export async function evaluateSecurity(
       blocklistFetchStatus.error ?? "Blocklist fetch timed out";
     analyzerStatus.isDegraded = true;
     analyzerStatus.degradationReasons?.push(
-      `blocklist_timeout_${config.blocklistTimeoutMs}ms`,
+      `blocklist_timeout_${getBlocklistTimeoutMs()}ms`,
     );
   } else if (blocklistFetchStatus.blocked) {
     analyzerStatus.blocklistStatus = "error";

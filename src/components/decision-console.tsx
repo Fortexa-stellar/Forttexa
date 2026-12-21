@@ -121,6 +121,11 @@ export function DecisionConsole() {
   const [generatedAction, setGeneratedAction] = useState<AgentAction | null>(null);
   const [generatingAction, setGeneratingAction] = useState(false);
   const [preparingXdr, setPreparingXdr] = useState(false);
+  const [signing, setSigning] = useState(false);
+  // Set synchronously before the first await so a second click that lands before
+  // React re-renders with `signing` still cannot open a competing wallet prompt.
+  const signingRef = useRef(false);
+  const evaluationInFlight = useRef(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [signError, setSignError] = useState<{ code: FreighterSignErrorCode; message: string } | null>(null);
 
@@ -137,7 +142,7 @@ export function DecisionConsole() {
     [selectedScenarioId]
   );
 
-  const writeDisabled = loading || preparingXdr || sessionLoading || !isOperator;
+  const writeDisabled = loading || signing || preparingXdr || sessionLoading || !isOperator;
   const canHumanApprove = decisionData?.result.decision === "REQUIRE_APPROVAL";
 
   const activeAction = generatedAction ?? selectedScenario?.action;
@@ -197,7 +202,7 @@ export function DecisionConsole() {
   }
 
   async function runDecision(approvedByHuman = false, actionOverride?: AgentAction) {
-    if (!ensureOperator()) return;
+    if (evaluationInFlight.current || !ensureOperator()) return;
     if (!selectedScenario && !actionOverride && !generatedAction) return;
 
     if (approvedByHuman && !canHumanApprove) {
@@ -205,6 +210,8 @@ export function DecisionConsole() {
       return;
     }
 
+    // Guard synchronously because a second click can precede the disabled render.
+    evaluationInFlight.current = true;
     setLoading(true);
     setMessage(null);
 
@@ -278,6 +285,7 @@ export function DecisionConsole() {
       setMessage(err);
       pushToast("error", err);
     } finally {
+      evaluationInFlight.current = false;
       setLoading(false);
     }
   }
@@ -901,8 +909,8 @@ export function DecisionConsole() {
                   disabled={writeDisabled || quoteExpired || (!signedXdrInput.trim() && !unsignedXdr)}
                   className="w-full gap-2 sm:w-auto"
                 >
-                  {loading ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : null}
-                  Sign & submit
+                  {signing || loading ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : null}
+                  {signing ? "Waiting for Freighter..." : "Sign & submit"}
                 </Button>
               )}
             </div>
