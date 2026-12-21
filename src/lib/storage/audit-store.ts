@@ -6,6 +6,11 @@ import type { AuditPagination } from "@/lib/audit/pagination";
 import { runWithDatabase, runWithDatabaseStrict } from "@/lib/storage/db";
 import { getFortexaStoreDir, getFortexaStorePath, resolveContainedStorePath } from "@/lib/storage/paths";
 import type { ContainedStorePath } from "@/lib/storage/paths";
+import {
+  compareSpendingWindows,
+  type SpendingComparison,
+  type SpendingComparisonOptions,
+} from "@/lib/audit/spending-comparison";
 import type { AuditEntry, DailyUsage, DecisionType } from "@/lib/types/domain";
 
 type AuditStoreFile = {
@@ -244,6 +249,18 @@ export async function listAuditEntries(
   return pagination
     ? filtered.slice(pagination.offset, pagination.offset + pagination.limit)
     : filtered;
+}
+
+/**
+ * Server-side spending comparison for one account across two equal adjacent
+ * UTC windows. Reads only the supplied user's entries so accounts never mix.
+ */
+export async function getSpendingComparison(
+  userId: string,
+  options: SpendingComparisonOptions = {},
+): Promise<SpendingComparison> {
+  const entries = await listAuditEntries(userId);
+  return compareSpendingWindows(entries, options);
 }
 
 export async function listAllAuditEntriesByUser(filter?: AuditFilter) {

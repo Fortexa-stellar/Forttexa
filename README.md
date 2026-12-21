@@ -139,6 +139,7 @@ Fortexa currently does **not perform server-side signing or private-key custody*
 - Operators can forcefully revoke a compromised or stale session mapping via `DELETE /api/auth/wallet/revoke`. This deterministically removes the mapping from storage, requiring the user to reconnect their wallet.
 - Manual arbitrary wallet assignment in UI is removed.
 - `/api/stellar/balance` auto-syncs missing wallet mapping from session when possible.
+- Failed balance reads return a normalized Horizon category with a typed recovery action; the wallet card keeps the last successful observation separate from the current error and never retries a payment. See [docs/wallet-horizon-recovery.md](docs/wallet-horizon-recovery.md).
 
 ---
 
@@ -163,6 +164,10 @@ Decision outcomes:
 Before committing a policy change, operators can dry-run the unsaved draft from the Policy editor (**Run simulation**). The draft is evaluated against the seeded demo scenarios — and, optionally, a small recent-audit sample — and the result shows each action's `current → proposed` decision so risky edits surface before they go live.
 
 Simulation is strictly read-only: it never saves the policy and never consumes usage. Saving still happens only through `POST /api/policy`. See `src/lib/decision/simulate.ts` and `POST /api/policy/simulate`.
+
+### 6.1b Policy Draft Recovery
+
+Unsaved policy edits are recovered after navigation or reload from a versioned `sessionStorage` draft scoped to the signed-in account and baseline revision. The editor offers a validated diff with explicit Restore and Discard controls, lists stale drafts from older revisions separately, clears drafts on sign-out or successful save, and keeps editing available when storage is blocked. See [docs/policy-draft-recovery.md](docs/policy-draft-recovery.md) for a reproducible example.
 
 ### 6.2 Signed XDR Payment Path
 
@@ -200,6 +205,7 @@ Additional behavior:
 - Decisions are appended to audit store at evaluation time.
 - `/activity` reads entries by authenticated session user id.
 - Export endpoint supports `mine` and `all` scopes in JSON/CSV.
+- `/activity` shows a server-side spending comparison across two equal adjacent UTC windows with exact per-asset totals, duplicate-reference handling, incomplete-record counts and an accessible table. See [docs/activity-spending-comparison.md](docs/activity-spending-comparison.md).
 
 ### Hash chain integrity
 
@@ -674,6 +680,8 @@ Common Stellar Horizon failures during the signed payment flow:
 - **`tx_insufficient_fee`**: The provided fee is below the current network minimum. Increase the base fee.
 - **`op_no_destination`**: The destination account does not exist on the network. Verify the destination address.
 - **`op_underfunded`**: Your source wallet lacks the XLM necessary to complete the payment and satisfy the network base reserve.
+
+For wallet balance refresh failures, rate limits and offline recovery, see [docs/wallet-horizon-recovery.md](docs/wallet-horizon-recovery.md).
 
 ---
 

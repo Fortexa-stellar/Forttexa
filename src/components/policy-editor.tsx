@@ -19,8 +19,20 @@ import {
   type PolicyFieldErrors,
   type PolicyValidationGate,
 } from "@/lib/policy/activation";
+import {
+  POLICY_DRAFT_SCHEMA_VERSION,
+  clearAllPolicyDrafts,
+  clearPolicyDraftsForAccount,
+  collectPolicyDraftRecoveries,
+  getPolicyDraftStorage,
+  removePolicyDraft,
+  savePolicyDraft,
+  type PolicyDraftRecord,
+  type PolicyDraftRecovery,
+} from "@/lib/policy/draft-recovery";
 import type { DecisionType, PolicyConfig } from "@/lib/types/domain";
 import { hasSensitiveField } from "@/lib/settings/save-safety";
+import { formatDiffChange, generatePolicyDiff } from "@/lib/validation/diff";
 import { PolicyImportExport } from "@/components/policy-import-export";
 import type { PolicyExport } from "@/lib/policy/import-export";
 
@@ -91,7 +103,15 @@ export function PolicyEditor({
   networkMatches: boolean;
   networkFingerprint: string;
 }) {
-  const { isOperator, loading: sessionLoading } = useAuthSession();
+  const {
+    isOperator,
+    loading: sessionLoading,
+    authenticated,
+    userId,
+    wallet,
+    email,
+  } = useAuthSession();
+  const accountKey = authenticated ? (userId ?? wallet ?? email ?? null) : null;
   const [policy, setPolicy] = useState<PolicyConfig | null>(null);
   const [allowedDomains, setAllowedDomains] = useState("");
   const [blockedDomains, setBlockedDomains] = useState("");
@@ -115,6 +135,12 @@ export function PolicyEditor({
   const [previewingRollback, setPreviewingRollback] = useState(false);
   const [validationGate, setValidationGate] = useState<PolicyValidationGate>(INITIAL_POLICY_VALIDATION_GATE);
   const [serverNetworkMatches, setServerNetworkMatches] = useState<boolean | null>(null);
+  const [baselinePolicy, setBaselinePolicy] = useState<PolicyConfig | null>(null);
+  const [draftRecovery, setDraftRecovery] = useState<{
+    restorable: PolicyDraftRecovery | null;
+    stale: PolicyDraftRecovery[];
+  } | null>(null);
+  const [draftStorageAvailable, setDraftStorageAvailable] = useState(true);
 
   const sensitivePayload = hasSensitiveField(policy);
   const networkMismatch = !networkMatches || serverNetworkMatches === false;
@@ -151,6 +177,7 @@ export function PolicyEditor({
       }
 
       setPolicy(payload.policy);
+      setBaselinePolicy(payload.policy);
       setAllowedDomains(listToText(payload.policy.allowedDomains));
       setBlockedDomains(listToText(payload.policy.blockedDomains));
       setAllowedTools(listToText(payload.policy.allowedTools));
@@ -194,6 +221,7 @@ export function PolicyEditor({
       }
 
       setPolicy(payload.policy);
+      setBaselinePolicy(payload.policy);
       setAllowedDomains(listToText(payload.policy.allowedDomains));
       setBlockedDomains(listToText(payload.policy.blockedDomains));
       setAllowedTools(listToText(payload.policy.allowedTools));
@@ -301,6 +329,7 @@ export function PolicyEditor({
       }
 
       setPolicy(payload.policy);
+      setBaselinePolicy(payload.policy);
       setAllowedDomains(listToText(payload.policy.allowedDomains));
       setBlockedDomains(listToText(payload.policy.blockedDomains));
       setAllowedTools(listToText(payload.policy.allowedTools));
@@ -309,6 +338,8 @@ export function PolicyEditor({
       setVersion(payload.version ?? null);
       setStatus(successStatus);
       resetActivationGate();
+      if (accountKey) clearPolicyDraftsForAccount(getPolicyDraftStorage(), accountKey);
+      setDraftRecovery(null);
       await loadHistory();
       return true;
     } catch (error) {
@@ -522,6 +553,7 @@ export function PolicyEditor({
       }
 
       setPolicy(payload.policy);
+      setBaselinePolicy(payload.policy);
       setAllowedDomains(listToText(payload.policy.allowedDomains));
       setBlockedDomains(listToText(payload.policy.blockedDomains));
       setAllowedTools(listToText(payload.policy.allowedTools));
@@ -532,6 +564,8 @@ export function PolicyEditor({
       setRollbackPreviewVersion(null);
       setRollbackPreviewStatus(null);
       resetActivationGate();
+      if (accountKey) clearPolicyDraftsForAccount(getPolicyDraftStorage(), accountKey);
+      setDraftRecovery(null);
       setStatus(`Rollback successful to version ${versionToRollback}.`);
       await loadHistory();
     } catch (error) {
@@ -563,12 +597,15 @@ export function PolicyEditor({
       }
 
       setPolicy(payload.policy);
+      setBaselinePolicy(payload.policy);
       setAllowedDomains(listToText(payload.policy.allowedDomains));
       setBlockedDomains(listToText(payload.policy.blockedDomains));
       setAllowedTools(listToText(payload.policy.allowedTools));
       setBlockedTools(listToText(payload.policy.blockedTools));
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
+      if (accountKey) clearPolicyDraftsForAccount(getPolicyDraftStorage(), accountKey);
+      setDraftRecovery(null);
       setStatus("Policy imported successfully.");
       await loadHistory();
     } catch (error) {
@@ -595,6 +632,107 @@ export function PolicyEditor({
     return () => { active = false; };
   }, [networkFingerprint]);
 
+  /** Reload any validated draft for this account and baseline revision, keeping stale revisions separate. */
+  useEffect(() => {
+    if (!accountKey || !baselinePolicy || version === null) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- clear recovery UI when no scoped baseline exists
+      setDraftRecovery(null);
+      return;
+    }
+    const result = collectPolicyDraftRecoveries(getPolicyDraftStorage(), {
+      accountKey,
+      currentVersion: version,
+      baselinePolicy,
+    });
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- storage availability is observed from sessionStorage
+    setDraftStorageAvailable(result.storageAvailable);
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- draft recovery is loaded for the loaded baseline revision
+    setDraftRecovery(
+      result.restorable || result.stale.length > 0
+        ? { restorable: result.restorable, stale: result.stale }
+        : null,
+    );
+  }, [accountKey, baselinePolicy, version]);
+
+  /** Save the unsaved edit as a tab-local draft; storage failure never blocks editing. */
+  useEffect(() => {
+    if (!accountKey || !baselinePolicy || version === null || !policy) return;
+    if (draftRecovery && (draftRecovery.restorable || draftRecovery.stale.length > 0)) return;
+
+    const draftPolicy: PolicyConfig = {
+      ...policy,
+      allowedDomains: textToList(allowedDomains),
+      blockedDomains: textToList(blockedDomains),
+      allowedTools: textToList(allowedTools),
+      blockedTools: textToList(blockedTools),
+    };
+    const storage = getPolicyDraftStorage();
+    if (!generatePolicyDiff(baselinePolicy, draftPolicy).hasChanges) {
+      removePolicyDraft(storage, accountKey, version);
+      return;
+    }
+
+    const saved = savePolicyDraft(storage, {
+      schemaVersion: POLICY_DRAFT_SCHEMA_VERSION,
+      accountKey,
+      baselineVersion: version,
+      policy: draftPolicy,
+      savedAt: new Date().toISOString(),
+    });
+    if (!saved) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- show that recovery is unavailable without disabling edits
+      setDraftStorageAvailable(false);
+    }
+  }, [
+    accountKey,
+    baselinePolicy,
+    version,
+    policy,
+    allowedDomains,
+    blockedDomains,
+    allowedTools,
+    blockedTools,
+    draftRecovery,
+  ]);
+
+  /** Sign-out clears every tab-local draft for this browser tab. */
+  useEffect(() => {
+    if (authenticated === false && !sessionLoading) {
+      clearAllPolicyDrafts(getPolicyDraftStorage());
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- sign-out clears recovery UI
+      setDraftRecovery(null);
+    }
+  }, [authenticated, sessionLoading]);
+
+  function restoreDraft(recovery: PolicyDraftRecovery) {
+    const restored = recovery.draft.policy;
+    setPolicy(restored);
+    setAllowedDomains(listToText(restored.allowedDomains));
+    setBlockedDomains(listToText(restored.blockedDomains));
+    setAllowedTools(listToText(restored.allowedTools));
+    setBlockedTools(listToText(restored.blockedTools));
+    setConflict(null);
+    setValidationGate(INITIAL_POLICY_VALIDATION_GATE);
+    setDraftRecovery((prev) => (prev ? { restorable: null, stale: prev.stale } : null));
+    setStatus("Recovered unsaved policy draft.");
+  }
+
+  function discardDraft(record: PolicyDraftRecord) {
+    if (accountKey) {
+      removePolicyDraft(getPolicyDraftStorage(), accountKey, record.baselineVersion);
+    }
+    setDraftRecovery((prev) => {
+      if (!prev) return prev;
+      const restorable =
+        prev.restorable?.draft.baselineVersion === record.baselineVersion ? null : prev.restorable;
+      const stale = prev.stale.filter(
+        (item) => item.draft.baselineVersion !== record.baselineVersion,
+      );
+      return restorable || stale.length > 0 ? { restorable, stale } : null;
+    });
+    setStatus(`Discarded unsaved draft from v${record.baselineVersion}.`);
+  }
+
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- initial data fetch on mount
     void loadPolicy();
@@ -617,6 +755,104 @@ export function PolicyEditor({
         <Alert className="border-amber-500/40 bg-amber-500/10">
           <AlertTitle>Viewer mode</AlertTitle>
           <AlertDescription>Policy editing is disabled. Only operator role can update policy.</AlertDescription>
+        </Alert>
+      ) : null}
+
+      {draftRecovery?.restorable ? (
+        <Alert
+          className="border-sky-500/40 bg-sky-500/10"
+          data-testid="policy-draft-recovery"
+        >
+          <AlertTitle>Recover unsaved draft</AlertTitle>
+          <AlertDescription>
+            <p>
+              An unsaved draft based on policy version {draftRecovery.restorable.draft.baselineVersion} was
+              found in this tab.
+            </p>
+            {draftRecovery.restorable.diff && draftRecovery.restorable.diff.hasChanges ? (
+              <div className="mt-2 space-y-1" data-testid="policy-draft-diff">
+                <p>
+                  Validated diff: {draftRecovery.restorable.diff.summary.added} added,{" "}
+                  {draftRecovery.restorable.diff.summary.removed} removed,{" "}
+                  {draftRecovery.restorable.diff.summary.modified} modified.
+                </p>
+                <ul className="list-disc space-y-1 pl-4 text-xs">
+                  {draftRecovery.restorable.diff.changes.map((change) => (
+                    <li key={`${change.type}:${change.path}`} className="break-words font-mono">
+                      {formatDiffChange(change)}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <p className="mt-2 text-sm">The stored draft matches the current policy.</p>
+            )}
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                data-testid="restore-policy-draft-button"
+                onClick={() => restoreDraft(draftRecovery.restorable as PolicyDraftRecovery)}
+                disabled={loading}
+              >
+                Restore draft
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                data-testid="discard-policy-draft-button"
+                onClick={() => discardDraft(draftRecovery.restorable!.draft)}
+                disabled={loading}
+              >
+                Discard draft
+              </Button>
+            </div>
+          </AlertDescription>
+        </Alert>
+      ) : null}
+
+      {draftRecovery && draftRecovery.stale.length > 0 ? (
+        <Alert
+          className="border-amber-500/40 bg-amber-500/10"
+          data-testid="policy-stale-drafts"
+        >
+          <AlertTitle>Stale drafts from earlier revisions</AlertTitle>
+          <AlertDescription>
+            <p className="mb-2">
+              These drafts were saved against an older policy revision. They stay separate and cannot
+              be restored on the current revision.
+            </p>
+            <div className="space-y-2">
+              {draftRecovery.stale.map((item) => (
+                <div
+                  key={item.draft.baselineVersion}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[hsl(var(--border))] px-3 py-2 text-sm"
+                  data-testid={`policy-stale-draft-${item.draft.baselineVersion}`}
+                >
+                  <span>
+                    Draft based on v{item.draft.baselineVersion} (current v{item.currentVersion})
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    data-testid={`discard-stale-draft-${item.draft.baselineVersion}`}
+                    onClick={() => discardDraft(item.draft)}
+                    disabled={loading}
+                  >
+                    Discard stale draft
+                  </Button>
+                </div>
+              ))}
+            </div>
+          </AlertDescription>
+        </Alert>
+      ) : null}
+
+      {!draftStorageAvailable ? (
+        <Alert className="border-amber-500/40 bg-amber-500/10" data-testid="draft-storage-unavailable">
+          <AlertTitle>Draft recovery unavailable</AlertTitle>
+          <AlertDescription>
+            This browser blocked tab-local storage. You can still edit and save the policy.
+          </AlertDescription>
         </Alert>
       ) : null}
 

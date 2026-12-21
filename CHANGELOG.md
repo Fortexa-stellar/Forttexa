@@ -18,13 +18,13 @@ When a pull request changes security-sensitive behavior (any item marked **chang
 - None yet.
 
 ### Policy
-- None yet.
+- **[Added]** Versioned tab-local policy draft recovery scoped to account and baseline revision, with validated restore/discard diff and stale-revision separation ([`src/lib/policy/draft-recovery.ts`](src/lib/policy/draft-recovery.ts), [`src/components/policy-editor.tsx`](src/components/policy-editor.tsx)).
 
 ### Audit
-- None yet.
+- **[Added]** Server-side account-scoped spending comparison across two equal adjacent UTC windows with exact per-asset totals, duplicate reference handling, incomplete record counts and accessible table ([`src/lib/audit/spending-comparison.ts`](src/lib/audit/spending-comparison.ts), [`src/app/activity/page.tsx`](src/app/activity/page.tsx)).
 
 ### Payment
-- None yet.
+- **[Added]** Normalized Horizon failure recovery actions, bounded read retry with cancellation, and separate last-successful observation in the wallet status card; payment submission is never retried ([`src/lib/utils/horizonErrors.ts`](src/lib/utils/horizonErrors.ts), [`src/components/wallet-status-card.tsx`](src/components/wallet-status-card.tsx)).
 
 ---
 
