@@ -1,11 +1,35 @@
 'use client';
 
-import { Clock4, ScrollText } from "lucide-react";
+import { useState, useRef } from "react";
+import { Clock4, Loader2, RefreshCw, ScrollText } from "lucide-react";
 
 import { DecisionBadge } from "@/components/decision-badge";
 import { Card, CardContent } from "@/components/ui/card";
+import {
+  readTransactionStatusResponse,
+  reconciliationStatusDetail,
+  reconciliationStatusLabel,
+  type StellarTransactionReconciliationStatus,
+  type TransactionReconciliationView,
+} from "@/lib/stellar/reconciliation";
 import { formatAuditTimestamp } from "@/lib/utils/format";
 import type { AuditEntry } from "@/lib/types/domain";
+
+type ActiveReconciliationRequest = {
+  auditEntryId: string;
+  requestId: number;
+  controller?: AbortController;
+};
+
+const RECONCILIATION_TONE: Record<StellarTransactionReconciliationStatus, string> = {
+  confirmed: "border-emerald-500/30 bg-emerald-500/10 text-emerald-200",
+  unsuccessful: "border-rose-500/30 bg-rose-500/10 text-rose-200",
+  not_found: "border-amber-500/30 bg-amber-500/10 text-amber-200",
+  unavailable: "border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] text-[hsl(var(--muted-foreground))]",
+};
+
+const RECONCILIATION_BUTTON_CLASS =
+  "inline-flex items-center gap-1 rounded-md border border-[hsl(var(--border))] px-2 py-1 text-xs font-medium transition-colors hover:border-[hsl(var(--accent)/0.4)] hover:text-[hsl(var(--foreground))] disabled:cursor-not-allowed disabled:opacity-60";
 
 export function ActivityTimeline({
   entries = [],
@@ -14,6 +38,66 @@ export function ActivityTimeline({
   entries?: AuditEntry[];
   compact?: boolean;
 }) {
+  // The reconciliation state is keyed by audit entry id so a lookup result can
+  // only ever decorate the row it belongs to.
+  const [reconciliations, setReconciliations] = useState<
+    Record<string, TransactionReconciliationView>
+  >({});
+  const activeRequestRef = useRef<ActiveReconciliationRequest | null>(null);
+  const requestCounterRef = useRef(0);
+
+  async function reconcileTransaction(entry: AuditEntry) {
+    if (!entry.stellarTxHash) {
+      return;
+    }
+
+    // Supersede any in-flight lookup. The controller cancels the network
+    // request and the request id invalidates its response, so a late answer for
+    // a previously selected row can never update the current row's state.
+    const previous = activeRequestRef.current;
+    previous?.controller?.abort();
+
+    const requestId = requestCounterRef.current + 1;
+    requestCounterRef.current = requestId;
+    const controller = typeof AbortController === "undefined" ? undefined : new AbortController();
+    activeRequestRef.current = { auditEntryId: entry.id, requestId, controller };
+
+    setReconciliations((current) => {
+      const next = { ...current };
+      if (previous && next[previous.auditEntryId]?.phase === "loading") {
+        delete next[previous.auditEntryId];
+      }
+      next[entry.id] = { phase: "loading" };
+      return next;
+    });
+
+    let view: TransactionReconciliationView;
+    try {
+      const response = await fetch(
+        `/api/stellar/transaction-status?auditEntryId=${encodeURIComponent(entry.id)}`,
+        {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          cache: "no-store",
+          signal: controller?.signal,
+        },
+      );
+      view = await readTransactionStatusResponse(response);
+    } catch {
+      view = {
+        phase: "settled",
+        status: "unavailable",
+        detail: reconciliationStatusDetail("unavailable"),
+      };
+    }
+
+    if (activeRequestRef.current?.requestId !== requestId) {
+      return;
+    }
+
+    setReconciliations((current) => ({ ...current, [entry.id]: view }));
+  }
+
   if (!entries || entries.length === 0) {
     return (
       <Card>
@@ -68,6 +152,13 @@ export function ActivityTimeline({
             ) : (
               <p className="mt-2 truncate text-xs text-[hsl(var(--muted-foreground))]">{entry.explanation}</p>
             )}
+            {entry.stellarTxHash ? (
+              <TransactionReconciliationControl
+                entry={entry}
+                reconciliation={reconciliations[entry.id]}
+                onCheck={reconcileTransaction}
+              />
+            ) : null}
             {!compact ? (
               <div className="mt-2 grid gap-2 sm:grid-cols-3">
                 <div className="rounded-lg bg-[hsl(var(--muted)/0.35)] px-3 py-2 text-xs">
@@ -95,6 +186,73 @@ export function ActivityTimeline({
           </div>
         );
       })}
+    </div>
+  );
+}
+
+/**
+ * On-demand, read-only network check for one activity entry. It renders a
+ * lookup button, a refresh action once a result exists, and the current
+ * reconciliation state. It never triggers a payment.
+ */
+function TransactionReconciliationControl({
+  entry,
+  reconciliation,
+  onCheck,
+}: {
+  entry: AuditEntry;
+  reconciliation?: TransactionReconciliationView;
+  onCheck: (entry: AuditEntry) => Promise<void>;
+}) {
+  const loading = reconciliation?.phase === "loading";
+  const settled = reconciliation?.phase === "settled" ? reconciliation : undefined;
+  const actionLabel = reconciliation ? "Refresh status" : "Check Testnet status";
+
+  return (
+    <div
+      className="mt-3 flex flex-wrap items-center gap-2 text-xs"
+      data-testid="transaction-reconciliation"
+      data-reconciliation-entry={entry.id}
+      data-reconciliation-state={loading ? "loading" : settled ? settled.status : "idle"}
+    >
+      <button
+        type="button"
+        onClick={() => void onCheck(entry)}
+        disabled={loading}
+        data-action="check-transaction-status"
+        aria-label={`${actionLabel} for ${entry.action.name}`}
+        className={RECONCILIATION_BUTTON_CLASS}
+      >
+        {loading ? (
+          <>
+            <Loader2 aria-hidden="true" className="h-3 w-3 animate-spin" />
+            Checking Testnet…
+          </>
+        ) : (
+          <>
+            <RefreshCw aria-hidden="true" className="h-3 w-3" />
+            {actionLabel}
+          </>
+        )}
+      </button>
+      {loading ? (
+        <span role="status" className="text-[hsl(var(--muted-foreground))]">
+          Checking the Testnet network…
+        </span>
+      ) : null}
+      {settled ? (
+        <span
+          role="status"
+          data-status={settled.status}
+          className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 font-medium ${RECONCILIATION_TONE[settled.status]}`}
+        >
+          {reconciliationStatusLabel(settled.status)}
+          {settled.ledger === undefined ? null : ` · ledger ${settled.ledger}`}
+        </span>
+      ) : null}
+      {settled ? (
+        <span className="text-[hsl(var(--muted-foreground))]">{settled.detail}</span>
+      ) : null}
     </div>
   );
 }

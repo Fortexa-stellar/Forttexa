@@ -200,6 +200,7 @@ Additional behavior:
 - Decisions are appended to audit store at evaluation time.
 - `/activity` reads entries by authenticated session user id.
 - Export endpoint supports `mine` and `all` scopes in JSON/CSV.
+- The activity timeline can reconcile a submitted payment against Stellar Testnet on demand via `GET /api/stellar/transaction-status?auditEntryId=…`. The lookup is read-only, resolves the transaction hash from the caller's own audit entry (never from the request), and reports one of `confirmed`, `unsuccessful`, `not_found`, or `unavailable`. It never submits or re-submits a transaction.
 
 ### Hash chain integrity
 

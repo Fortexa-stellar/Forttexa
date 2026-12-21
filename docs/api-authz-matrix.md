@@ -62,6 +62,7 @@ Session tokens are signed HMAC-SHA256 cookies (`fortexa_session`) carrying a gen
 | Method | Route | Access Level | Unauthenticated | Viewer | State-Changing | Notes |
 |--------|-------|-------------|-----------------|--------|----------------|-------|
 | GET | `/api/stellar/balance` | operator, viewer | 401 | 200 | No | Returns XLM balance for the authenticated user's linked wallet |
+| GET | `/api/stellar/transaction-status` | operator, viewer | 401 | 200 | No | Read-only reconciliation of a submitted payment against Horizon. Requires `auditEntryId`; the transaction hash is resolved from that entry only when it belongs to the caller (foreign or unknown ids return 404), and entries without a transaction reference return 409 `NO_TRANSACTION_REFERENCE`. Never submits a transaction. |
 | POST | `/api/stellar/setup` | operator, viewer | 401 | 200 | Yes | Links a Stellar wallet to the current user session |
 | POST | `/api/stellar/build-payment` | signer only | 401 | 403 | No (builds unsigned XDR) | Constructs an unsigned Stellar payment transaction; requires a prior authorized audit entry |
 | POST | `/api/stellar/submit-signed` | signer only | 401 | 403 | Yes | Requires the audit entry ID and a signed native payment matching its unexpired APPROVE/WARN quote |
