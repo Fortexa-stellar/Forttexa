@@ -611,7 +611,7 @@ export function DecisionConsole() {
               Run evaluation
             </Button>
 
-            <DecisionResultView result={decisionData?.result} />
+            <DecisionResultView result={decisionData?.result} action={activeAction} />
 
             <div className="flex justify-between">
               <Button variant="ghost" onClick={() => setStep(1)} className="gap-2">
@@ -635,7 +635,7 @@ export function DecisionConsole() {
           <CardContent className="space-y-4">
             {decisionData ? (
               <>
-                <DecisionResultView result={decisionData.result} />
+                <DecisionResultView result={decisionData.result} action={activeAction} />
                 <Button onClick={() => runDecision(true)} disabled={writeDisabled || !canHumanApprove} className="w-full">
                   Approve & continue
                 </Button>
