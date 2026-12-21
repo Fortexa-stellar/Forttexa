@@ -23,6 +23,15 @@ import type { DecisionType, PolicyConfig } from "@/lib/types/domain";
 import { hasSensitiveField } from "@/lib/settings/save-safety";
 import { PolicyImportExport } from "@/components/policy-import-export";
 import type { PolicyExport } from "@/lib/policy/import-export";
+import {
+  changedSelectiveRestoreLists,
+  isSelectiveRestorePreviewCurrent,
+  previewSelectiveRestore,
+  SELECTIVE_RESTORE_LIST_FIELDS,
+  type SelectiveRestoreListField,
+  type SelectiveRestorePreview,
+} from "@/lib/validation/diff";
+import { SELECTIVE_RESTORE_LIST_LABELS } from "@/lib/validation/selective-restore";
 
 type PolicyResponse = {
   policy?: PolicyConfig;
@@ -30,6 +39,9 @@ type PolicyResponse = {
   version?: number;
   error?: string;
   code?: string;
+  details?: {
+    fieldErrors?: Record<string, string[]>;
+  };
 };
 
 type PolicyConflictResponse = {
@@ -84,6 +96,14 @@ function textToList(text: string) {
     .filter(Boolean);
 }
 
+function formatRuleValue(value: unknown): string {
+  if (value === undefined) return "";
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  return JSON.stringify(value);
+}
+
 export function PolicyEditor({
   networkMatches,
   networkFingerprint,
@@ -115,11 +135,29 @@ export function PolicyEditor({
   const [previewingRollback, setPreviewingRollback] = useState(false);
   const [validationGate, setValidationGate] = useState<PolicyValidationGate>(INITIAL_POLICY_VALIDATION_GATE);
   const [serverNetworkMatches, setServerNetworkMatches] = useState<boolean | null>(null);
+  // Selective restore state is appended after existing hooks so hook slots stay stable.
+  const [restoreVersion, setRestoreVersion] = useState<number | null>(null);
+  const [restoreSelectedLists, setRestoreSelectedLists] = useState<SelectiveRestoreListField[]>([]);
+  const [restorePreview, setRestorePreview] = useState<SelectiveRestorePreview | null>(null);
+  const [restoreStatus, setRestoreStatus] = useState<string | null>(null);
 
   const sensitivePayload = hasSensitiveField(policy);
   const networkMismatch = !networkMatches || serverNetworkMatches === false;
   const writeDisabled = loading || sessionLoading || !isOperator;
   const saveDisabled = writeDisabled || serverNetworkMatches !== true || networkMismatch || sensitivePayload;
+
+  /** Clear any selective restore preview — used whenever the baseline changes. */
+  function clearSelectiveRestore() {
+    setRestoreVersion(null);
+    setRestoreSelectedLists([]);
+    setRestorePreview(null);
+    setRestoreStatus(null);
+  }
+
+  /** A preview is usable only while it was built from the current baseline version. */
+  const activeRestorePreview = isSelectiveRestorePreviewCurrent(restorePreview, version)
+    ? restorePreview
+    : null;
 
   /** Assemble the unsaved draft policy from the current editor state. */
   function buildDraftPolicy(base: PolicyConfig): PolicyConfig {
@@ -159,6 +197,7 @@ export function PolicyEditor({
       setVersion(payload.version ?? null);
       setConflict(null);
       setValidationGate(INITIAL_POLICY_VALIDATION_GATE);
+      clearSelectiveRestore();
       setStatus("Policy loaded.");
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Unexpected policy load error.");
@@ -202,6 +241,7 @@ export function PolicyEditor({
       setVersion(payload.version ?? null);
       setConflict(null);
       setValidationGate(INITIAL_POLICY_VALIDATION_GATE);
+      clearSelectiveRestore();
       setStatus("Reloaded latest policy from server. Local edits discarded — please re-enter your changes.");
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Unexpected reload error.");
@@ -261,7 +301,7 @@ export function PolicyEditor({
         if (conflictBody.code === "NETWORK_MISMATCH") {
           setServerNetworkMatches(false);
           setStatus(conflictBody.error ?? "Server network changed. Saving is disabled.");
-          return;
+          return false;
         }
         const expectedVersion =
           conflictBody.expectedVersion ?? version ?? -1;
@@ -274,6 +314,8 @@ export function PolicyEditor({
             conflictBody.error ??
             "Policy was changed by another operator. Please reload and retry.",
         });
+        setRestorePreview(null);
+        setRestoreStatus("Selective restore preview invalidated by a version conflict. Reload and preview again.");
         setStatus(
           `Conflict: server is at v${conflictBody.currentVersion ?? "?"}, your edit was based on v${
             conflictBody.expectedVersion ?? version ?? "?"
@@ -307,6 +349,7 @@ export function PolicyEditor({
       setBlockedTools(listToText(payload.policy.blockedTools));
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
+      clearSelectiveRestore();
       setStatus(successStatus);
       resetActivationGate();
       await loadHistory();
@@ -531,6 +574,7 @@ export function PolicyEditor({
       setRollbackPreview(null);
       setRollbackPreviewVersion(null);
       setRollbackPreviewStatus(null);
+      clearSelectiveRestore();
       resetActivationGate();
       setStatus(`Rollback successful to version ${versionToRollback}.`);
       await loadHistory();
@@ -569,6 +613,7 @@ export function PolicyEditor({
       setBlockedTools(listToText(payload.policy.blockedTools));
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
+      clearSelectiveRestore();
       setStatus("Policy imported successfully.");
       await loadHistory();
     } catch (error) {
@@ -577,6 +622,120 @@ export function PolicyEditor({
     } finally {
       setLoading(false);
     }
+  }
+
+  function handleSelectRestoreVersion(entry: PolicyHistoryEntry) {
+    if (!isOperator) {
+      setStatus("Viewer role is read-only. Login as operator to preview a selective restore.");
+      return;
+    }
+
+    if (restoreVersion === entry.version) {
+      clearSelectiveRestore();
+      return;
+    }
+
+    setRestoreVersion(entry.version);
+    setRestorePreview(null);
+    if (!policy || !entry.policy) {
+      setRestoreSelectedLists([]);
+      setRestoreStatus("Policy data is unavailable for this version, so selective restore cannot be previewed.");
+      return;
+    }
+
+    setRestoreSelectedLists(changedSelectiveRestoreLists(policy, entry.policy));
+    setRestoreStatus(null);
+  }
+
+  function toggleRestoreList(field: SelectiveRestoreListField) {
+    if (!isOperator) {
+      setStatus("Viewer role is read-only. Login as operator to preview a selective restore.");
+      return;
+    }
+    setRestoreSelectedLists((current) =>
+      current.includes(field)
+        ? current.filter((item) => item !== field)
+        : [...current, field],
+    );
+    setRestorePreview(null);
+    setRestoreStatus(null);
+  }
+
+  function handlePreviewSelectiveRestore() {
+    if (!isOperator) {
+      setStatus("Viewer role is read-only. Login as operator to preview a selective restore.");
+      return;
+    }
+    if (!policy) {
+      setRestoreStatus("Policy is not loaded yet.");
+      return;
+    }
+    if (restoreVersion === null) {
+      setRestoreStatus("Select one historical version first.");
+      return;
+    }
+
+    const target = history.find((entry) => entry.version === restoreVersion);
+    if (!target?.policy) {
+      setRestorePreview(null);
+      setRestoreStatus("Policy data is unavailable for the selected version.");
+      return;
+    }
+
+    const changedLists = changedSelectiveRestoreLists(policy, target.policy);
+    const selectedLists = restoreSelectedLists.filter((field) => changedLists.includes(field));
+    if (selectedLists.length === 0) {
+      setRestorePreview(null);
+      setRestoreStatus("Select at least one changed rule list to preview.");
+      return;
+    }
+
+    const preview = previewSelectiveRestore({
+      basePolicy: policy,
+      baseVersion: version,
+      historicalPolicy: target.policy,
+      targetVersion: target.version,
+      selectedLists,
+    });
+    setRestorePreview(preview);
+    setRestoreStatus(
+      preview.hasChanges
+        ? `Preview for v${target.version}: ${preview.diff.summary.added} added, ${preview.diff.summary.removed} removed, ${preview.diff.summary.modified} modified rule change(s). Nothing was saved.`
+        : `Preview for v${target.version}: the selected lists match the current policy. Nothing was saved.`,
+    );
+  }
+
+  function handleApplySelectiveRestore() {
+    if (!isOperator) {
+      setStatus("Viewer role is read-only. Login as operator to restore policy lists.");
+      return;
+    }
+
+    const preview = activeRestorePreview;
+    if (!preview || !preview.hasChanges) {
+      setRestoreStatus("Preview is missing or stale. Preview the selective restore again.");
+      return;
+    }
+
+    setAllowedDomains(listToText(preview.draft.allowedDomains));
+    setBlockedDomains(listToText(preview.draft.blockedDomains));
+    setAllowedTools(listToText(preview.draft.allowedTools));
+    setBlockedTools(listToText(preview.draft.blockedTools));
+    resetActivationGate();
+    setSimulation(null);
+    setSimStatus(null);
+    setRestorePreview(null);
+    setRestoreStatus(
+      `Draft updated from v${preview.targetVersion}. Validate and save explicitly to apply it.`,
+    );
+    setStatus(
+      `Selective restore draft loaded from v${preview.targetVersion}. Validate and save explicitly.`,
+    );
+  }
+
+  function handleCancelSelectiveRestore() {
+    clearSelectiveRestore();
+    setRestoreStatus("Selective restore canceled. No changes were applied.");
   }
 
   useEffect(() => {
@@ -600,6 +759,15 @@ export function PolicyEditor({
     void loadPolicy();
     void loadHistory();
   }, [loadPolicy, loadHistory]);
+
+  const restoreTargetEntry =
+    restoreVersion !== null
+      ? history.find((entry) => entry.version === restoreVersion)
+      : undefined;
+  const restoreChangedLists =
+    policy && restoreTargetEntry?.policy
+      ? changedSelectiveRestoreLists(policy, restoreTargetEntry.policy)
+      : [];
 
   return (
     <div className="space-y-6">
@@ -806,6 +974,17 @@ export function PolicyEditor({
                   >
                     Preview
                   </Button>
+                  <Button
+                    variant={restoreVersion === entry.version ? "default" : "outline"}
+                    size="sm"
+                    disabled={writeDisabled || !entry.policy}
+                    aria-pressed={restoreVersion === entry.version}
+                    aria-label={restoreVersion === entry.version ? `Close selective restore for version ${entry.version}` : `Select version ${entry.version} for selective restore`}
+                    data-testid={`selective-restore-version-${entry.version}`}
+                    onClick={() => handleSelectRestoreVersion(entry)}
+                  >
+                    Selective
+                  </Button>
                 </div>
               </div>
             );
@@ -815,6 +994,137 @@ export function PolicyEditor({
             <p className="text-xs text-[hsl(var(--muted-foreground))] mt-2">
               Rollback is unavailable because no prior policy versions exist.
             </p>
+          ) : null}
+
+          {restoreVersion !== null ? (
+            <div
+              className="mt-3 space-y-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.2)] p-4"
+              data-testid="selective-restore-panel"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-sm font-semibold">Selective restore from v{restoreVersion}</p>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={handleCancelSelectiveRestore}
+                  data-testid="cancel-selective-restore"
+                >
+                  Cancel
+                </Button>
+              </div>
+
+              {!restoreTargetEntry?.policy ? (
+                <Alert className="border-amber-500/40 bg-amber-500/10">
+                  <AlertTitle>Selective restore unavailable</AlertTitle>
+                  <AlertDescription>
+                    Policy data is not available for this historical version.
+                  </AlertDescription>
+                </Alert>
+              ) : (
+                <>
+                  <p className="text-xs text-[hsl(var(--muted-foreground))]">
+                    Choose the changed domain or tool lists to restore from v{restoreVersion}. The draft is built
+                    from the current baseline, v{version ?? "?"}.
+                  </p>
+                  <div className="space-y-2">
+                    {SELECTIVE_RESTORE_LIST_FIELDS.map((field) => {
+                      const changed = restoreChangedLists.includes(field);
+                      return (
+                        <label
+                          key={field}
+                          className={`flex items-center gap-2 text-sm ${changed ? "" : "text-[hsl(var(--muted-foreground))]"}`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={restoreSelectedLists.includes(field)}
+                            disabled={writeDisabled || !changed}
+                            data-testid={`selective-restore-list-${field}`}
+                            onChange={() => toggleRestoreList(field)}
+                          />
+                          <span>{SELECTIVE_RESTORE_LIST_LABELS[field]}</span>
+                          <span className="text-xs text-[hsl(var(--muted-foreground))]">
+                            {changed ? "changed" : "unchanged"}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={handlePreviewSelectiveRestore}
+                      disabled={writeDisabled || restoreSelectedLists.length === 0}
+                      data-testid="preview-selective-restore"
+                    >
+                      Preview selective restore
+                    </Button>
+                  </div>
+                </>
+              )}
+
+              {restorePreview && !activeRestorePreview ? (
+                <Alert
+                  className="border-amber-500/40 bg-amber-500/10"
+                  data-testid="selective-restore-stale"
+                >
+                  <AlertTitle>Preview invalidated</AlertTitle>
+                  <AlertDescription>
+                    The policy baseline changed. Preview the selective restore again before applying it.
+                  </AlertDescription>
+                </Alert>
+              ) : null}
+
+              {activeRestorePreview ? (
+                <div className="space-y-2" data-testid="selective-restore-diff">
+                  <p className="text-sm font-semibold">Exact rule changes</p>
+                  {activeRestorePreview.diff.changes.length === 0 ? (
+                    <p className="text-xs text-[hsl(var(--muted-foreground))]">
+                      No rule changes for the selected lists.
+                    </p>
+                  ) : (
+                    <ul className="space-y-0.5">
+                      {activeRestorePreview.diff.changes.map((change) => (
+                        <li
+                          key={`${change.type}:${change.path}`}
+                          className="rounded bg-[hsl(var(--muted)/0.35)] px-2 py-1 font-mono text-xs"
+                        >
+                          {change.type} {change.path}
+                          {change.oldValue !== undefined
+                            ? ` (was ${formatRuleValue(change.oldValue)})`
+                            : ""}
+                          {change.newValue !== undefined
+                            ? ` (next ${formatRuleValue(change.newValue)})`
+                            : ""}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      size="sm"
+                      onClick={handleApplySelectiveRestore}
+                      disabled={writeDisabled || !activeRestorePreview.hasChanges}
+                      data-testid="apply-selective-restore"
+                    >
+                      Apply to draft
+                    </Button>
+                    <span className="text-xs text-[hsl(var(--muted-foreground))]">
+                      This only updates the draft. Validation and an explicit save are still required.
+                    </span>
+                  </div>
+                </div>
+              ) : null}
+
+              {restoreStatus ? (
+                <p
+                  className="text-xs text-[hsl(var(--muted-foreground))]"
+                  data-testid="selective-restore-status"
+                >
+                  {restoreStatus}
+                </p>
+              ) : null}
+            </div>
           ) : null}
 
 
@@ -915,7 +1225,7 @@ export function PolicyEditor({
         >
           Activate policy
         </Button>
-        <Button variant="outline" onClick={loadPolicy} disabled={loading}>Reload</Button>
+        <Button variant="outline" onClick={loadPolicy} disabled={loading} data-testid="reload-policy-button">Reload</Button>
         <Button variant="outline" onClick={loadHistory} disabled={loading}>Reload History</Button>
       </div>
 
