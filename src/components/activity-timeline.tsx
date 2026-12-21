@@ -1,6 +1,7 @@
 'use client';
 
 import { Clock4, ScrollText } from "lucide-react";
+import Link from "next/link";
 
 import { DecisionBadge } from "@/components/decision-badge";
 import { Card, CardContent } from "@/components/ui/card";
@@ -63,6 +64,15 @@ export function ActivityTimeline({
                 <p className="rounded-lg bg-[hsl(var(--muted)/0.35)] px-3 py-2 break-words">{entry.explanation}</p>
                 <p className="inline-flex items-center gap-1 text-xs break-all">
                   <ScrollText aria-hidden="true" className="h-3 w-3 shrink-0" /> {entry.id}
+                </p>
+                <p>
+                  <Link
+                    href={`/activity/${encodeURIComponent(entry.id)}`}
+                    aria-label={`View payment journey for ${entry.action.name}, ${timeInfo.formatted}`}
+                    className="text-xs underline underline-offset-4"
+                  >
+                    View payment journey
+                  </Link>
                 </p>
               </div>
             ) : (
