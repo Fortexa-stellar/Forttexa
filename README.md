@@ -463,12 +463,19 @@ JSON `POST` routes that accept request bodies enforce a shared size limit before
 - `POST /api/policy/rollback` (`operator`)
 - `POST /api/policy/rollback/preview` (`operator`) — read-only rollback impact preview
 
+When a policy save returns a version conflict, the policy editor can compare the
+loaded baseline, local draft, and latest server policy. Non-overlapping field
+changes are combined; conflicting fields require an explicit local/server
+choice. Applying the preview rebases an unsaved draft on the latest version;
+the operator must still save it explicitly.
+
 ### Decision / Planning
 - `POST /api/decision` (`operator`)
 - `POST /api/agent/plan` (`operator`, Groq-backed)
 
 ### Audit / Observability
 - `GET /api/audit`
+- `GET /api/audit/count` (`operator`) — returns only the number of audit rows with a non-empty Stellar transaction hash and the collection timestamp
 - `GET /api/audit/export?format=json|csv&scope=mine|all&from=<ISO8601>&to=<ISO8601>&decision=APPROVE|WARN|REQUIRE_APPROVAL|BLOCK&domain=<string>&actionId=<string>`
   - **Filters:** `from` / `to` (ISO 8601 date), `decision`, `domain`, `actionId` — all optional
   - **Scope:** `mine` (own entries) or `all` (operator only)

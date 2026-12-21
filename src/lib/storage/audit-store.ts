@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import { randomUUID } from "node:crypto";
 
-import { GENESIS_HASH, computeEntryHash } from "@/lib/audit/hash-chain";
+import { GENESIS_HASH, computeEntryHash, verifyHashChain } from "@/lib/audit/hash-chain";
 import type { AuditPagination } from "@/lib/audit/pagination";
 import { runWithDatabase, runWithDatabaseStrict } from "@/lib/storage/db";
 import { getFortexaStoreDir, getFortexaStorePath, resolveContainedStorePath } from "@/lib/storage/paths";
@@ -102,12 +102,17 @@ export function verifyAndRedactExport(
     a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0,
   );
 
-  const verification = verifyHashChain(ordered);
-  if (!verification.valid) {
+  const isValid = verifyHashChain(
+    ordered.map((entry) => ({
+      hash: entry.entryHash ?? "",
+      previousHash: entry.previousHash ?? GENESIS_HASH,
+    })),
+  );
+  if (!isValid) {
     return {
       ok: false,
       code: "CHAIN_INVALID",
-      error: verification.error ?? "Audit hash chain failed verification.",
+      error: "Audit hash chain failed verification.",
     };
   }
 
@@ -293,6 +298,32 @@ export async function listAllAuditEntriesByUser(filter?: AuditFilter) {
   }
 
   return result;
+}
+
+export async function countAuditEntriesWithStellarTxHash(): Promise<number> {
+  const db = await runWithDatabase(
+    "countAuditEntriesWithStellarTxHash",
+    async (pool) => {
+      const result = await pool.query<{ count: string | number }>(
+        `
+        SELECT COUNT(*) AS count
+        FROM fortexa_audit_entries
+        WHERE NULLIF(payload ->> 'stellarTxHash', '') IS NOT NULL
+      `,
+      );
+      return Number(result.rows[0]?.count ?? 0);
+    },
+  );
+
+  if (db.available) {
+    return db.value;
+  }
+
+  const store = await readStore();
+  return Object.values(store.auditByUser).reduce(
+    (count, entries) => count + entries.filter((entry) => Boolean(entry.stellarTxHash)).length,
+    0,
+  );
 }
 
 export async function appendAuditEntry(userId: string, entry: AuditEntry) {
