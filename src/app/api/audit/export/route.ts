@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
+import { auditFilterFromSearchParams } from "@/lib/audit/activity-filters";
 import { requestIdFor } from "@/lib/http/request-id";
 import { markNoStore } from "@/lib/audit/no-store";
 import { requireAuth } from "@/lib/auth/require-auth";
@@ -64,9 +65,7 @@ export async function GET(request: NextRequest) {
   const scope = request.nextUrl.searchParams.get("scope")?.toLowerCase() ?? "mine";
 
   const filter: AuditFilter = {
-    from: request.nextUrl.searchParams.get("from") ?? undefined,
-    to: request.nextUrl.searchParams.get("to") ?? undefined,
-    decision: request.nextUrl.searchParams.get("decision") ?? undefined,
+    ...auditFilterFromSearchParams(request.nextUrl.searchParams),
     domain: request.nextUrl.searchParams.get("domain") ?? undefined,
     actionId: request.nextUrl.searchParams.get("actionId") ?? undefined,
   };

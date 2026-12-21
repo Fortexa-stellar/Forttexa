@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import { randomUUID } from "node:crypto";
 
-import { GENESIS_HASH, computeEntryHash } from "@/lib/audit/hash-chain";
+import { GENESIS_HASH, computeEntryHash, verifyHashChain } from "@/lib/audit/hash-chain";
 import type { AuditPagination } from "@/lib/audit/pagination";
 import { runWithDatabase, runWithDatabaseStrict } from "@/lib/storage/db";
 import { getFortexaStoreDir, getFortexaStorePath, resolveContainedStorePath } from "@/lib/storage/paths";
@@ -107,7 +107,7 @@ export function verifyAndRedactExport(
     return {
       ok: false,
       code: "CHAIN_INVALID",
-      error: verification.error ?? "Audit hash chain failed verification.",
+      error: verification.reason ?? "Audit hash chain failed verification.",
     };
   }
 
@@ -121,10 +121,13 @@ function applyFilter(
   if (!filter) return entries;
 
   const { from, to, decision, domain, actionId } = filter;
+  const fromMs = from !== undefined ? Date.parse(from) : undefined;
+  const toMs = to !== undefined ? Date.parse(to) : undefined;
 
   return entries.filter((entry) => {
-    if (from !== undefined && entry.timestamp < from) return false;
-    if (to !== undefined && entry.timestamp > to) return false;
+    const entryMs = Date.parse(entry.timestamp);
+    if (fromMs !== undefined && (Number.isNaN(entryMs) || entryMs < fromMs)) return false;
+    if (toMs !== undefined && (Number.isNaN(entryMs) || entryMs > toMs)) return false;
     if (decision !== undefined && entry.decision !== decision) return false;
     if (
       domain !== undefined &&
@@ -223,10 +226,16 @@ export async function listAuditEntries(
         )
       : await pool.query<{ payload: AuditEntry }>(query, [userId]);
 
-    return applyFilter(
+    const filtered = applyFilter(
       result.rows.map((row) => row.payload),
       filter,
     );
+
+    // The filter must run before pagination. Without a filter the SQL query
+    // already applied LIMIT/OFFSET; with a filter, slice the filtered rows here.
+    if (!pagination) return filtered;
+    if (filter === undefined) return filtered;
+    return filtered.slice(pagination.offset, pagination.offset + pagination.limit);
   });
 
   if (db.available) {
