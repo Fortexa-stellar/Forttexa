@@ -241,10 +241,7 @@ export function WalletStatusCard({
   const [copyState, setCopyState] = useState<CopyState>("idle");
   const [balanceChange, setBalanceChange] = useState<BalanceChange | null>(null);
   const copyResetTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const balanceController = useRef<BalanceRefreshController | null>(null);
-  if (!balanceController.current) {
-    balanceController.current = new BalanceRefreshController();
-  }
+  const balanceController = useRef<BalanceRefreshController>(new BalanceRefreshController());
 
   const connectedAccount = connectedAccountOverride === undefined ? detectedAccount : connectedAccountOverride;
   const linkedAccountKey = `${session.wallet ?? ""}|${connectedAccount ?? ""}`;
