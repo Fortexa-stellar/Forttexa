@@ -7,6 +7,12 @@ import { Check, Copy, RefreshCw, Wallet } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { resolveWalletCardState, type WalletCardState } from "@/lib/auth/session-wallet";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
+import {
+  BalanceRefreshController,
+  describeBalanceChange,
+  formatStroopsAsXlm,
+  type BalanceChange,
+} from "@/lib/stellar/balance-tracker";
 import { truncateMiddle } from "@/lib/utils/format";
 import { cn } from "@/lib/utils/cn";
 
@@ -17,10 +23,36 @@ type WalletData = {
   provider?: string;
   publicKey?: string;
   balance?: string;
+  balanceStroops?: string;
+  observedAt?: string;
   message?: string;
   error?: string;
   network?: string;
 };
+
+/** Accessible summary of the last successful balance change. */
+function BalanceChangeSummary({ change }: { change: BalanceChange | null }) {
+  if (!change) return null;
+  const delta = BigInt(change.deltaStroops);
+  return (
+    <p
+      role="status"
+      aria-live="polite"
+      data-testid="wallet-balance-change"
+      data-delta-stroops={change.deltaStroops}
+      className={cn(
+        "mt-2 text-xs",
+        delta > 0n
+          ? "text-emerald-300"
+          : delta < 0n
+            ? "text-rose-300"
+            : "text-[hsl(var(--muted-foreground))]",
+      )}
+    >
+      {describeBalanceChange(change)}
+    </p>
+  );
+}
 
 /** Read the account currently selected in Freighter without prompting for access. */
 async function readConnectedAccount(): Promise<string | null> {
@@ -207,17 +239,39 @@ export function WalletStatusCard({
   const [data, setData] = useState<WalletData | null>(null);
   const [loading, setLoading] = useState(false);
   const [copyState, setCopyState] = useState<CopyState>("idle");
+  const [balanceChange, setBalanceChange] = useState<BalanceChange | null>(null);
   const copyResetTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const balanceController = useRef<BalanceRefreshController | null>(null);
+  if (!balanceController.current) {
+    balanceController.current = new BalanceRefreshController();
+  }
+
+  const connectedAccount = connectedAccountOverride === undefined ? detectedAccount : connectedAccountOverride;
+  const linkedAccountKey = `${session.wallet ?? ""}|${connectedAccount ?? ""}`;
+
+  // Reset the in-memory baseline whenever the linked account or session wallet
+  // changes. This also invalidates any refresh that is still in flight.
+  useEffect(() => {
+    balanceController.current?.reset();
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- clears the change summary when the baseline resets
+    setBalanceChange(null);
+  }, [linkedAccountKey]);
 
   useEffect(() => {
     let isActive = true;
+    const controller = balanceController.current!;
 
     const loadWallet = async () => {
+      const token = controller.beginRefresh();
       setLoading(true);
       try {
         const response = await fetch("/api/stellar/balance");
         const payload = (await response.json()) as WalletData;
         if (isActive) {
+          const result = controller.acceptResponse(token, payload);
+          if (result.status === "applied") {
+            setBalanceChange(controller.getLastChange());
+          }
           setData(payload);
         }
       } catch {
@@ -245,14 +299,14 @@ export function WalletStatusCard({
         clearTimeout(copyResetTimeout.current);
       }
     };
-  }, [connectedAccountOverride]);
+  }, [connectedAccountOverride, linkedAccountKey]);
 
   const walletState = resolveWalletCardState({
     authenticated: session.authenticated,
     revoked,
     role: session.role,
     sessionWallet: session.wallet,
-    connectedAccount: connectedAccountOverride === undefined ? detectedAccount : connectedAccountOverride,
+    connectedAccount,
   });
 
   async function handleRevoke() {
@@ -261,6 +315,8 @@ export function WalletStatusCard({
       const response = await fetch("/api/auth/wallet/revoke", { method: "DELETE" });
       if (response.ok) {
         setRevoked(true);
+        balanceController.current?.reset();
+        setBalanceChange(null);
         setData(null);
         setDetectedAccount(null);
       }
@@ -270,12 +326,19 @@ export function WalletStatusCard({
   }
 
   async function handleRefresh() {
+    const controller = balanceController.current!;
+    const token = controller.beginRefresh();
     setLoading(true);
     try {
       const response = await fetch("/api/stellar/balance");
       const payload = (await response.json()) as WalletData;
+      const result = controller.acceptResponse(token, payload);
+      if (result.status === "applied") {
+        setBalanceChange(controller.getLastChange());
+      }
       setData(payload);
     } catch {
+      // A failed read leaves the baseline and last change untouched.
       setData(null);
     } finally {
       setLoading(false);
@@ -298,34 +361,37 @@ export function WalletStatusCard({
   }
   if (compact) {
     return (
-      <div className="surface-elevated flex items-center justify-between gap-4 p-5">
-        <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[hsl(var(--accent)/0.1)]">
-            <Wallet className="h-5 w-5 text-[hsl(var(--accent))]" />
+      <div className="surface-elevated p-5">
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[hsl(var(--accent)/0.1)]">
+              <Wallet className="h-5 w-5 text-[hsl(var(--accent))]" />
+            </div>
+            <div>
+              <p className="text-xs uppercase tracking-wider text-[hsl(var(--muted-foreground))]">Session wallet</p>
+              {data?.publicKey && walletState.status !== "signed_out" ? (
+                <p className="font-mono text-sm">{truncateMiddle(data.publicKey, 8, 8)}</p>
+              ) : (
+                <p className="text-sm text-[hsl(var(--muted-foreground))]">Not linked</p>
+              )}
+            </div>
           </div>
-          <div>
-            <p className="text-xs uppercase tracking-wider text-[hsl(var(--muted-foreground))]">Session wallet</p>
-            {data?.publicKey && walletState.status !== "signed_out" ? (
-              <p className="font-mono text-sm">{truncateMiddle(data.publicKey, 8, 8)}</p>
-            ) : (
-              <p className="text-sm text-[hsl(var(--muted-foreground))]">Not linked</p>
-            )}
+          <div className="text-right">
+            <p className="text-xs text-[hsl(var(--muted-foreground))]">Balance</p>
+            <p className="text-lg font-semibold">{data?.balance ?? "—"} <span className="text-sm font-normal text-[hsl(var(--muted-foreground))]">XLM</span></p>
           </div>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={handleRefresh}
+            disabled={loading}
+            aria-label={loading ? "Refreshing wallet…" : "Refresh wallet balance"}
+            className="shrink-0"
+          >
+            <RefreshCw aria-hidden="true" className={cn("h-4 w-4", loading && "animate-spin")} />
+          </Button>
         </div>
-        <div className="text-right">
-          <p className="text-xs text-[hsl(var(--muted-foreground))]">Balance</p>
-          <p className="text-lg font-semibold">{data?.balance ?? "—"} <span className="text-sm font-normal text-[hsl(var(--muted-foreground))]">XLM</span></p>
-        </div>
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={handleRefresh}
-          disabled={loading}
-          aria-label={loading ? "Refreshing wallet…" : "Refresh wallet balance"}
-          className="shrink-0"
-        >
-          <RefreshCw aria-hidden="true" className={cn("h-4 w-4", loading && "animate-spin")} />
-        </Button>
+        <BalanceChangeSummary change={balanceChange} />
       </div>
     );
   }
@@ -349,7 +415,20 @@ export function WalletStatusCard({
           <div className="rounded-xl bg-[hsl(var(--muted)/0.4)] p-4">
             <p className="text-[10px] uppercase tracking-wider text-[hsl(var(--muted-foreground))]">Balance</p>
             <p className="mt-1 text-xl font-semibold">{data.balance ?? "0"} <span className="text-sm font-normal">XLM</span></p>
+            {data.balanceStroops ? (
+              <p className="mt-1 font-mono text-[10px] text-[hsl(var(--muted-foreground))]">
+                {formatStroopsAsXlm(data.balanceStroops)} XLM exact
+              </p>
+            ) : null}
           </div>
+          {balanceChange ? (
+            <div className="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] p-4 sm:col-span-2">
+              <p className="text-[10px] uppercase tracking-wider text-[hsl(var(--muted-foreground))]">
+                Last change
+              </p>
+              <BalanceChangeSummary change={balanceChange} />
+            </div>
+          ) : null}
           {data.network ? (
             <p className="text-xs text-[hsl(var(--muted-foreground))] sm:col-span-2">Network: {data.network}</p>
           ) : null}
