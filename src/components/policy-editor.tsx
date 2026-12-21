@@ -23,6 +23,14 @@ import type { DecisionType, PolicyConfig } from "@/lib/types/domain";
 import { hasSensitiveField } from "@/lib/settings/save-safety";
 import { PolicyImportExport } from "@/components/policy-import-export";
 import type { PolicyExport } from "@/lib/policy/import-export";
+import {
+  buildRuleHistoryProjection,
+  describeRulePlacement,
+  rulePlacementAtVersion,
+  searchRuleTraces,
+  type HistoryGap,
+  type RuleHistoryEvent,
+} from "@/lib/policy/history-projection";
 
 type PolicyResponse = {
   policy?: PolicyConfig;
@@ -84,6 +92,37 @@ function textToList(text: string) {
     .filter(Boolean);
 }
 
+/** One sentence that explains why a stretch of history cannot be replayed. */
+function describeHistoryGap(gap: HistoryGap): string {
+  if (gap.reason === "unknown_start") {
+    return `History starts at v${gap.newerVersion}; earlier versions are not loaded.`;
+  }
+
+  if (gap.reason === "unreadable_policy") {
+    return `Version v${gap.missingVersions[0] ?? gap.newerVersion} has no readable policy data.`;
+  }
+
+  const count = gap.missingCount ?? gap.missingVersions.length;
+  const label = gap.missingVersions.length > 0
+    ? gap.missingVersions.map((version) => `v${version}`).join(", ")
+    : `${count} version(s)`;
+
+  return `Missing between v${gap.olderVersion ?? "?"} and v${gap.newerVersion}: ${label}.`;
+}
+
+/** One sentence that explains what happened to a rule in one saved version. */
+function describeRuleEvent(event: RuleHistoryEvent): string {
+  if (event.change === "added") {
+    return `added to the ${describeRulePlacement(event.to)}`;
+  }
+
+  if (event.change === "removed") {
+    return `removed from the ${describeRulePlacement(event.from)}`;
+  }
+
+  return `moved from the ${describeRulePlacement(event.from)} to the ${describeRulePlacement(event.to)}`;
+}
+
 export function PolicyEditor({
   networkMatches,
   networkFingerprint,
@@ -115,6 +154,10 @@ export function PolicyEditor({
   const [previewingRollback, setPreviewingRollback] = useState(false);
   const [validationGate, setValidationGate] = useState<PolicyValidationGate>(INITIAL_POLICY_VALIDATION_GATE);
   const [serverNetworkMatches, setServerNetworkMatches] = useState<boolean | null>(null);
+  // Read-only trace panel state. It never touches the draft fields above.
+  const [ruleQuery, setRuleQuery] = useState("");
+  const [inspectedRuleKey, setInspectedRuleKey] = useState<string | null>(null);
+  const [inspectedVersion, setInspectedVersion] = useState<number | null>(null);
 
   const sensitivePayload = hasSensitiveField(policy);
   const networkMismatch = !networkMatches || serverNetworkMatches === false;
@@ -427,7 +470,7 @@ export function PolicyEditor({
 
   const loadHistory = useCallback(async () => {
     try {
-      const response = await fetch("/api/policy/history?limit=8", { cache: "no-store" });
+      const response = await fetch("/api/policy/history?limit=200", { cache: "no-store" });
       const payload = (await response.json()) as PolicyHistoryResponse;
 
       if (!response.ok || payload.error) {
@@ -600,6 +643,11 @@ export function PolicyEditor({
     void loadPolicy();
     void loadHistory();
   }, [loadPolicy, loadHistory]);
+
+  // Read-only projection of the saved versions, keyed by rule kind and value.
+  // Building it from the loaded history never changes the draft.
+  const ruleHistory = buildRuleHistoryProjection(history);
+  const ruleMatches = searchRuleTraces(ruleHistory, ruleQuery).slice(0, 20);
 
   return (
     <div className="space-y-6">
@@ -855,6 +903,176 @@ export function PolicyEditor({
                 Confirm rollback to v{rollbackPreviewVersion}
               </Button>
             </div>
+          ) : null}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Trace a rule through saved versions</CardTitle>
+          <CardDescription>
+            Read-only. Search a domain or tool to see when it entered, left, or moved between the allowed and blocked
+            lists. Inspecting a result never changes your unsaved edits.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              type="search"
+              value={ruleQuery}
+              onChange={(event) => setRuleQuery(event.target.value)}
+              placeholder="Search a domain or tool, e.g. api.safe-research.ai or domain:research-pro"
+              aria-label="Search saved rule history"
+              data-testid="rule-history-search"
+            />
+            <span
+              className="text-xs text-[hsl(var(--muted-foreground))]"
+              data-testid="rule-history-count"
+            >
+              {ruleMatches.length} of {ruleHistory.traces.length} rule(s) from {ruleHistory.versions.length} saved
+              version(s)
+            </span>
+          </div>
+
+          {ruleHistory.gaps.length > 0 ? (
+            <Alert className="border-amber-500/40 bg-amber-500/10" data-testid="rule-history-gaps">
+              <AlertTitle>Gaps in the available history</AlertTitle>
+              <AlertDescription>
+                <ul className="list-disc space-y-1 pl-4">
+                  {ruleHistory.gaps.map((gap) => (
+                    <li key={`${gap.reason}-${gap.newerVersion}-${gap.missingVersions.join(",")}`}>
+                      {describeHistoryGap(gap)}
+                    </li>
+                  ))}
+                </ul>
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
+          {ruleHistory.traces.length === 0 ? (
+            <p className="text-sm text-[hsl(var(--muted-foreground))]">
+              No saved rule history yet. Saved versions will appear here.
+            </p>
+          ) : ruleMatches.length === 0 ? (
+            <p className="text-sm text-[hsl(var(--muted-foreground))]" data-testid="rule-history-empty">
+              No saved rule matches “{ruleQuery}”. Try a shorter value or use a domain:/tool: prefix.
+            </p>
+          ) : (
+            <ul className="space-y-2">
+              {ruleMatches.map((trace) => {
+                const selected = trace.key === inspectedRuleKey;
+                return (
+                  <li
+                    key={trace.key}
+                    className={`rounded-lg border p-3 text-sm ${
+                      selected ? "border-[hsl(var(--accent)/0.6)] bg-[hsl(var(--accent)/0.05)]" : "border-[hsl(var(--border))]"
+                    }`}
+                    data-testid="rule-history-result"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        className="flex flex-wrap items-center gap-2 text-left"
+                        aria-expanded={selected}
+                        data-testid="rule-history-result-toggle"
+                        onClick={() => {
+                          if (selected) {
+                            setInspectedRuleKey(null);
+                            setInspectedVersion(null);
+                            return;
+                          }
+                          setInspectedRuleKey(trace.key);
+                          setInspectedVersion(ruleHistory.newestVersion);
+                        }}
+                      >
+                        <span className="rounded bg-[hsl(var(--muted)/0.5)] px-1.5 py-0.5 text-xs font-semibold uppercase">
+                          {trace.kind}
+                        </span>
+                        <span className="font-mono">{trace.value}</span>
+                      </button>
+                      <span className="text-xs text-[hsl(var(--muted-foreground))]">
+                        now: {describeRulePlacement(trace.currentPlacement)}
+                        {trace.hasGap ? " • gap in history" : ""}
+                      </span>
+                    </div>
+
+                    {selected ? (
+                      <div className="mt-3 space-y-2">
+                        <div className="flex flex-wrap items-center gap-1">
+                          {trace.initialVersion !== null ? (
+                            <Button
+                              size="sm"
+                              variant={inspectedVersion === trace.initialVersion ? "default" : "outline"}
+                              aria-pressed={inspectedVersion === trace.initialVersion}
+                              aria-label={`Inspect version ${trace.initialVersion}`}
+                              data-testid="rule-history-version-link"
+                              onClick={() => setInspectedVersion(trace.initialVersion)}
+                            >
+                              v{trace.initialVersion}
+                            </Button>
+                          ) : null}
+                          {trace.events.map((event) => (
+                            <Button
+                              key={`${event.version}-${event.change}`}
+                              size="sm"
+                              variant={inspectedVersion === event.version ? "default" : "outline"}
+                              aria-pressed={inspectedVersion === event.version}
+                              aria-label={`Inspect version ${event.version}`}
+                              data-testid="rule-history-version-link"
+                              onClick={() => setInspectedVersion(event.version)}
+                            >
+                              v{event.version}
+                            </Button>
+                          ))}
+                        </div>
+
+                        {inspectedVersion !== null ? (
+                          <p className="text-sm" data-testid="rule-history-version-state">
+                            v{inspectedVersion}: {describeRulePlacement(rulePlacementAtVersion(trace, inspectedVersion))}
+                          </p>
+                        ) : null}
+
+                        {trace.events.length === 0 ? (
+                          <p className="text-xs text-[hsl(var(--muted-foreground))]">
+                            No changes to this rule in the loaded history.
+                          </p>
+                        ) : (
+                          <ul className="space-y-1 text-xs">
+                            {trace.events.map((event) => (
+                              <li key={`${event.version}-${event.change}`} className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono font-semibold">v{event.version}</span>
+                                <span
+                                  className={
+                                    event.change === "added"
+                                      ? "text-emerald-400"
+                                      : event.change === "removed"
+                                        ? "text-red-400"
+                                        : "text-amber-400"
+                                  }
+                                >
+                                  {describeRuleEvent(event)}
+                                </span>
+                                {event.exact ? null : (
+                                  <span className="text-[hsl(var(--muted-foreground))]">
+                                    (at or before v{event.version}; history gap)
+                                  </span>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
+          {searchRuleTraces(ruleHistory, ruleQuery).length > ruleMatches.length ? (
+            <p className="text-xs text-[hsl(var(--muted-foreground))]">
+              Showing the first {ruleMatches.length} matches. Narrow the search to see the rest.
+            </p>
           ) : null}
         </CardContent>
       </Card>
