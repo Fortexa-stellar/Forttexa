@@ -8,6 +8,7 @@ export default defineConfig({
       "src/**/*.test.ts",
       "scripts/**/*.test.ts",
       "src/components/policy-editor.test.tsx",
+      "src/components/dashboard-actions.test.tsx",
       "src/components/decision-console.test.tsx",
     ],
     setupFiles: ["./vitest.setup.ts"],

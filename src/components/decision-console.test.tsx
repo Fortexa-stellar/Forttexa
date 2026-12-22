@@ -97,6 +97,7 @@ vi.mock("react", async () => {
 });
 
 import { DecisionConsole } from "./decision-console";
+import { MemoEditor } from "./memo-editor";
 
 const DESTINATION = "GBXFXNDLV4LSWA4VB7YIL5GBD7BVNR22SGBTDKMO2SBZZHDXSKZYCP7L";
 const UNSIGNED_XDR = "AAAAunsigned-envelope";
@@ -284,5 +285,113 @@ describe("DecisionConsole wallet signing", () => {
     (retry!.props!.onClick as () => void)();
     await flush();
     expect(freighter.signTransaction).toHaveBeenCalledTimes(2);
+  });
+});
+
+function findByTestId(node: unknown, testId: string): Tree | undefined {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const hit = findByTestId(child, testId);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  if (node && typeof node === "object" && "props" in (node as Tree)) {
+    const tree = node as Tree;
+    if (tree.props?.["data-testid"] === testId) return tree;
+    return findByTestId(tree.props?.children, testId);
+  }
+  return undefined;
+}
+
+function findMemoEditorProps(node: unknown): Record<string, unknown> | undefined {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const hit = findMemoEditorProps(child);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  if (node && typeof node === "object" && "props" in (node as Tree)) {
+    const tree = node as Tree;
+    const props = tree.props ?? {};
+    if (typeof props.onValueChange === "function" && typeof props.onTypeChange === "function") {
+      return props;
+    }
+    return findMemoEditorProps(props.children);
+  }
+  return undefined;
+}
+
+function renderMemoEditor(tree: Tree): Tree {
+  const props = findMemoEditorProps(tree);
+  expect(props).toBeDefined();
+  // MemoEditor is a pure function component; call it directly for assertions.
+  return (MemoEditor as unknown as (input: unknown) => Tree)(props);
+}
+
+describe("DecisionConsole memo review consistency", () => {
+  it("carries the exact multibyte memo into review and invalidates a prior review on change", () => {
+    // State slots appended after the original ones.
+    const MEMO_TYPE = 25;
+    const MEMO_VALUE = 26;
+
+    renderConsole();
+    states[STEP] = 4;
+    states[DESTINATION_SLOT] = DESTINATION;
+    states[EXECUTE_AMOUNT] = "5";
+    states[DECISION_DATA] = {
+      result: { decision: "APPROVE" },
+      auditEntry: { id: "audit-1" },
+      usage: { spentXLM: 0, toolCalls: 1 },
+    };
+    states[AUDIT_ENTRY_ID] = "audit-1";
+    states[18] = {
+      id: "pay-1",
+      name: "Research payment",
+      kind: "api_payment",
+      target: "research-pro:query",
+      domain: "api.safe-research.ai",
+      amountXLM: 5,
+      tool: "research-pro",
+    };
+
+    let tree = renderConsole();
+    expect(findByTestId(renderMemoEditor(tree), "memo-type")?.props?.value).toBe("text");
+    // Before any edit, the review shows the default memo that will be submitted.
+    expect(treeText(findByTestId(tree, "review-memo"))).toContain("fortexa:pay-1");
+
+    const memoInput = findByTestId(renderMemoEditor(tree), "memo-input");
+    expect(memoInput).toBeDefined();
+    (memoInput!.props!.onChange as (event: { target: { value: string } }) => void)({
+      target: { value: "é".repeat(14) },
+    });
+
+    // The exact 28-byte multibyte value is stored, and the prior review is invalidated.
+    expect(states[MEMO_VALUE]).toBe("é".repeat(14));
+    expect(states[DECISION_DATA]).toBeNull();
+    expect(states[AUDIT_ENTRY_ID]).toBeNull();
+    expect(states[BUILD_AUTHORIZATION]).toBeNull();
+    expect(states[UNSIGNED_XDR_SLOT]).toBe("");
+
+    // After a fresh decision, the review shows the exact submitted bytes.
+    states[DECISION_DATA] = {
+      result: { decision: "APPROVE" },
+      auditEntry: { id: "audit-2" },
+      usage: { spentXLM: 0, toolCalls: 2 },
+    };
+    tree = renderConsole();
+    expect(treeText(findByTestId(tree, "review-memo"))).toContain("é".repeat(14));
+
+    // Switching type invalidates the review again and starts per-type validation.
+    (findByTestId(renderMemoEditor(tree), "memo-type")!.props!.onChange as (event: { target: { value: string } }) => void)({
+      target: { value: "id" },
+    });
+    expect(states[MEMO_TYPE]).toBe("id");
+    expect(states[DECISION_DATA]).toBeNull();
+    tree = renderConsole();
+    const memoTree = renderMemoEditor(tree);
+    expect(treeText(findByTestId(memoTree, "memo-input"))).not.toContain("é".repeat(14));
+    expect(treeText(memoTree)).toContain("Memo id must be a decimal uint64 value");
   });
 });

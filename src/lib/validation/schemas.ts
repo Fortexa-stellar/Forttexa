@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { withMemoByteLimit } from "@/lib/stellar/memo";
+import { validateMemo } from "@/lib/stellar/memo";
 import { parseXlmNumberToStroops } from "@/lib/stellar/stroops";
 import {
   isValidPaymentAmountNumber,
@@ -77,12 +77,19 @@ export const stellarPublicKeySchema = z
   .min(56)
   .max(56);
 
+function validateTypedMemo(value: { memo?: string; memoType?: "text" | "id" | "hash" | "return" }, ctx: z.RefinementCtx) {
+  if (value.memo === undefined && (!value.memoType || value.memoType === "text")) return;
+  const result = validateMemo(value.memoType ?? "text", value.memo ?? "");
+  if (!result.ok) ctx.addIssue({ code: "custom", path: ["memo"], message: result.code });
+}
+
 const paymentQuoteInputSchema = z.object({
   destination: stellarPublicKeySchema,
-  memo: withMemoByteLimit(z.string()).optional(),
+  memo: z.string().optional(),
+  memoType: z.enum(["text", "id", "hash", "return"]).optional(),
   network: z.enum(["testnet"]).default("testnet"),
   asset: z.enum(["native"]).default("native"),
-});
+}).superRefine(validateTypedMemo);
 
 export const decisionRequestSchema = z
   .object({
@@ -90,6 +97,7 @@ export const decisionRequestSchema = z
     action: agentActionSchema.optional(),
     approvedByHuman: z.boolean().optional(),
     paymentQuoteInput: paymentQuoteInputSchema.optional(),
+    paymentQuote: paymentQuoteInputSchema.optional(),
   })
   .refine(
     (data) =>
@@ -119,7 +127,8 @@ export const stellarBuildPaymentRequestSchema = z.object({
       "amountXLM must be a positive decimal string with up to 7 decimals",
     ),
   asset: z.enum(["native"]).default("native"),
-  memo: withMemoByteLimit(z.string()).optional(),
+  memo: z.string().optional(),
+  memoType: z.enum(["text", "id", "hash", "return"]).optional(),
   network: z.enum(["testnet"]).default("testnet"),
   /**
    * Optional epoch-millisecond timestamp the client attaches to this
@@ -128,7 +137,7 @@ export const stellarBuildPaymentRequestSchema = z.object({
    * check is skipped -- existing clients are unaffected.
    */
   requestTimestampMs: z.number().finite().optional(),
-});
+}).superRefine(validateTypedMemo);
 
 const decisionReceiptSchema = z.object({
   destination: stellarPublicKeySchema,
@@ -136,13 +145,14 @@ const decisionReceiptSchema = z.object({
     message: PAYMENT_AMOUNT_ERROR,
   }),
   asset: z.enum(["native"]).default("native"),
-  memo: withMemoByteLimit(z.string().min(1)),
+  memo: z.string().min(1),
+  memoType: z.enum(["text", "id", "hash", "return"]).optional(),
   network: z.enum(["testnet"]).default("testnet"),
   receiptHash: z
     .string()
     .regex(/^[a-f0-9]{64}$/i)
     .optional(),
-});
+}).superRefine(validateTypedMemo);
 
 export const stellarSubmitSignedRequestSchema = z.object({
   signedXdr: z.string().min(20).max(120000),

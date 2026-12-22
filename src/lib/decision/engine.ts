@@ -6,7 +6,19 @@ import type {
   DailyUsage,
   DecisionResult,
   PolicyConfig,
+  PolicyTrigger,
 } from "@/lib/types/domain";
+
+/** Payment parameters that must agree with the action before an allow. */
+export interface PaymentComparison {
+  asset: string;
+  amount: number | string;
+  destination: string;
+  memo?: string;
+  network: string;
+}
+
+const STELLAR_ACCOUNT_SHAPE = /^G[A-Z2-7]{55}$/;
 
 function decideExplanation(result: DecisionResult): string {
   if (result.decision === "BLOCK") {
@@ -30,12 +42,76 @@ export function decisionAmountStroops(amountXLM: number): string | null {
   return stroops === null ? null : stroops.toString();
 }
 
+/** First rule/finding id that explains a decision, or null for a clean allow. */
+export function getPrimaryRuleId(result: Pick<DecisionResult, "primaryRuleId" | "triggeredPolicies">): string | null {
+  if (typeof result.primaryRuleId === "string" || result.primaryRuleId === null) {
+    return result.primaryRuleId;
+  }
+  return result.triggeredPolicies[0]?.code ?? null;
+}
+
+function canonicalDestination(value: string): string {
+  return value.trim().toUpperCase();
+}
+
+/**
+ * Compare the payment that will be built/submitted with the action that was
+ * evaluated. Any mismatch blocks instead of approving a different payment.
+ */
+function paymentTriggers(action: AgentAction, policy: PolicyConfig, payment: PaymentComparison): PolicyTrigger[] {
+  const triggers: PolicyTrigger[] = [];
+
+  if (payment.asset !== "native") {
+    triggers.push({
+      code: "UNSUPPORTED_ASSET",
+      message: "Payment asset is not supported by policy.",
+      severity: "high",
+    });
+  }
+
+  const paymentAmount = typeof payment.amount === "number" ? payment.amount : Number(payment.amount);
+  if (!Number.isFinite(paymentAmount) || paymentAmount !== action.amountXLM) {
+    triggers.push({
+      code: "PAYMENT_AMOUNT_MISMATCH",
+      message: "Payment amount does not match the evaluated action.",
+      severity: "high",
+    });
+  }
+
+  const destination = canonicalDestination(payment.destination);
+  if (!STELLAR_ACCOUNT_SHAPE.test(destination)) {
+    triggers.push({
+      code: "INVALID_DESTINATION",
+      message: "Payment destination is not a valid Stellar public key.",
+      severity: "high",
+    });
+  }
+
+  const memoRequired = (policy.memoRequiredDestinations ?? [])
+    .map(canonicalDestination)
+    .includes(destination);
+  if (memoRequired && !(payment.memo ?? "").trim()) {
+    triggers.push({
+      code: "MEMO_REQUIRED_MISSING",
+      message: "This destination requires a memo before payment.",
+      severity: "high",
+    });
+  }
+
+  return triggers;
+}
+
 export async function evaluateDecision(
   action: AgentAction,
   policy: PolicyConfig,
   usage: DailyUsage,
+  payment?: PaymentComparison,
 ): Promise<DecisionResult> {
   const policyResult = evaluatePolicy(action, policy, usage);
+  const comparisonTriggers = payment ? paymentTriggers(action, policy, payment) : [];
+  const triggers = [...policyResult.triggers, ...comparisonTriggers];
+  const comparisonHardBlock = comparisonTriggers.some((trigger) => trigger.severity === "high");
+
   // The analyzer and the blocklist are independent checks: an allow is only
   // possible when both allow the destination. A deny from either blocks.
   const [security, blocklist] = await Promise.all([
@@ -54,7 +130,7 @@ export async function evaluateDecision(
 
   let decision: DecisionResult["decision"] = "APPROVE";
 
-  if (policyResult.hardBlock || securityDeny) {
+  if (policyResult.hardBlock || comparisonHardBlock || securityDeny) {
     decision = "BLOCK";
   } else if (
     policyResult.requireApproval ||
@@ -77,18 +153,38 @@ export async function evaluateDecision(
     }
   }
 
+  const primaryRuleId = triggers[0]?.code ?? security.findings[0]?.code ?? null;
+
   const result: DecisionResult = {
     decision,
     explanation: "",
-    triggeredPolicies: policyResult.triggers,
+    triggeredPolicies: triggers,
     riskScore: security.riskScore,
     riskFindings: security.findings,
     requiresManualApproval: decision === "REQUIRE_APPROVAL",
     analyzerStatus: security.analyzerStatus,
+    primaryRuleId,
     ...(denyReasonCode ? { reasonCode: denyReasonCode } : {}),
   };
 
   result.explanation = decideExplanation(result);
 
   return result;
+}
+
+/** Build the payment comparison input from /api/decision quote fields. */
+export function buildPaymentComparisonFromQuoteInput(input: {
+  destination: string;
+  amountXLM: number;
+  memo?: string;
+  network?: string;
+  asset?: string;
+}): PaymentComparison {
+  return {
+    destination: input.destination,
+    amount: input.amountXLM,
+    asset: input.asset ?? "native",
+    memo: input.memo,
+    network: input.network ?? "testnet",
+  };
 }

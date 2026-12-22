@@ -131,6 +131,7 @@ export async function POST(request: NextRequest) {
       amountXLM: payload.amountXLM,
       asset: payload.asset,
       memo: payload.memo,
+      memoType: payload.memoType,
       network: payload.network,
     });
 
@@ -160,6 +161,7 @@ export async function POST(request: NextRequest) {
         destination: payload.destination,
         amountXLM: payload.amountXLM,
         memo: verification.quote.memo,
+        memoType: verification.quote.memoType ?? "text",
       },
       sourcePublicKey,
     );

@@ -29,12 +29,15 @@ vi.mock("@/lib/stellar/network-config", () => ({
 
 import { buildUnsignedPaymentTransaction } from "@/lib/stellar/client";
 import {
+  MEMO_INVALID_HASH_CODE,
+  MEMO_INVALID_ID_CODE,
   MEMO_MAX_BYTES,
   MEMO_TOO_LONG_CODE,
   MemoTooLongError,
   assertMemoWithinByteLimit,
   isMemoWithinByteLimit,
   memoByteLength,
+  validateMemo,
 } from "@/lib/stellar/memo";
 import { toPublicValidationDetails } from "@/lib/validation/errors";
 import {
@@ -228,5 +231,52 @@ describe("buildUnsignedPaymentTransaction", () => {
 
     const tx = TransactionBuilder.fromXDR(xdr, Networks.TESTNET) as Transaction;
     expect(tx.memo.value?.toString()).toBe("Fortexa payment");
+  });
+});
+
+describe("typed memo validation", () => {
+  it("accepts text at the exact UTF-8 byte limit and rejects one byte over", () => {
+    // 14 two-byte characters = 28 bytes exactly.
+    const exact = validateMemo("text", "é".repeat(14));
+    expect(exact).toEqual({ ok: true, type: "text", value: "é".repeat(14), byteLength: 28 });
+
+    // 29 characters of two bytes = 58 bytes; also the 28-char/29-byte case.
+    const over = validateMemo("text", `${"a".repeat(27)}é`);
+    expect(over.ok).toBe(false);
+    if (!over.ok) {
+      expect(over.code).toBe(MEMO_TOO_LONG_CODE);
+      expect(over.message).toContain("29 bytes");
+      expect(over.message).not.toContain("a".repeat(27));
+    }
+  });
+
+  it("canonicalizes and bounds uint64 id memos", () => {
+    expect(validateMemo("id", " 0042 ")).toEqual({
+      ok: true,
+      type: "id",
+      value: "42",
+      byteLength: 2,
+    });
+    expect(validateMemo("id", "18446744073709551615").ok).toBe(true);
+    const tooBig = validateMemo("id", "18446744073709551616");
+    expect(tooBig.ok).toBe(false);
+    if (!tooBig.ok) expect(tooBig.code).toBe(MEMO_INVALID_ID_CODE);
+    const negative = validateMemo("id", "-1");
+    expect(negative.ok).toBe(false);
+  });
+
+  it("requires exactly 64 hex characters for hash and return memos", () => {
+    const hex = "AB".repeat(32);
+    expect(validateMemo("hash", hex)).toEqual({
+      ok: true,
+      type: "hash",
+      value: hex.toLowerCase(),
+      byteLength: 32,
+    });
+    expect(validateMemo("return", hex).ok).toBe(true);
+    expect(validateMemo("hash", "ab".repeat(31)).ok).toBe(false);
+    expect(validateMemo("return", "zz".repeat(32)).ok).toBe(false);
+    const bad = validateMemo("hash", "not-hex");
+    if (!bad.ok) expect(bad.code).toBe(MEMO_INVALID_HASH_CODE);
   });
 });

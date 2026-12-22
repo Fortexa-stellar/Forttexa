@@ -278,3 +278,71 @@ describe("OpsDashboard metrics collection time", () => {
     expect(getTxLoading()).toBe(false);
   });
 });
+
+describe("OpsDashboard migration diagnostics refresh", () => {
+  beforeEach(() => {
+    hookIndex = 0;
+    states.length = 0;
+    setters.length = 0;
+    mockIntervals.length = 0;
+    mockEffectCb = null;
+    fetchMock.mockReset();
+    mockSetInterval.mockClear();
+    mockClearInterval.mockClear();
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("drops a stale migration response that lands after a newer refresh", async () => {
+    const pendingMigrations: Array<(value: unknown) => void> = [];
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes("/api/ops/migrations")) {
+        return new Promise((resolve) => {
+          pendingMigrations.push(resolve);
+        });
+      }
+      if (url.includes("/api/health")) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, timestamp: "2026-06-29T23:56:21Z", env: {}, blocklist: {} }) });
+      }
+      if (url.includes("/api/metrics")) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ timestamp: "2026-06-29T23:56:21Z", totals: { totalCount: 0, errorCount: 0, errorRate: 0 }, routes: [] }) });
+      }
+      if (url.includes("/api/audit/export")) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ entriesByUser: {} }) });
+      }
+      return Promise.reject(new Error("Not found"));
+    });
+
+    hookIndex = 0;
+    OpsDashboard({});
+    mockEffectCb!();
+    expect(pendingMigrations).toHaveLength(1);
+
+    // Second refresh starts before the first migration response arrives.
+    mockIntervals[0].fn();
+    expect(pendingMigrations).toHaveLength(2);
+
+    const newerBody = {
+      ok: true,
+      report: { registryCount: 1, ready: true, readFailed: false, truncated: false, summary: { applied: 1, pending: 0, unexpected: 0, unreadable: 0 }, applied: ["001"], pending: [], unexpected: [], unreadable: [], diagnostics: ["newer"] },
+    };
+    const olderBody = {
+      ok: true,
+      report: { registryCount: 1, ready: false, readFailed: false, truncated: false, summary: { applied: 0, pending: 1, unexpected: 0, unreadable: 0 }, applied: [], pending: ["001"], unexpected: [], unreadable: [], diagnostics: ["older"] },
+    };
+    const newer = { ok: true, status: 200, json: () => Promise.resolve(newerBody) };
+    const older = { ok: true, status: 200, json: () => Promise.resolve(olderBody) };
+
+    pendingMigrations[1]!(newer);
+    await flushPromises();
+    pendingMigrations[0]!(older);
+    await flushPromises();
+
+    const report = states[9] as { diagnostics: string[] };
+    expect(report.diagnostics).toEqual(["newer"]);
+    expect(states[10]).toBe("ok");
+  });
+});

@@ -1,3 +1,4 @@
+import { readStellarMemo } from "@/lib/stellar/typed-memo";
 import { NextRequest } from "next/server";
 import { TransactionBuilder, type Operation } from "@stellar/stellar-sdk";
 
@@ -148,11 +149,13 @@ function verifySignedXdrMatchesDecisionReceipt(
     networkPassphrase === "Test SDF Network ; September 2015"
       ? "testnet"
       : "testnet";
+  const actualMemo = readStellarMemo(decoded.memo);
   const actual = {
     destination: paymentOp.destination?.trim().toUpperCase(),
     amountXLM: String(paymentOp.amount ?? "0"),
     asset: "native",
-    memo: decoded.memo?.type === "text" ? String(decoded.memo.value ?? "") : "",
+    memo: actualMemo?.memo ?? "",
+    memoType: actualMemo?.memoType ?? "text",
     network,
   };
 
@@ -186,8 +189,10 @@ function verifySignedXdrMatchesDecisionReceipt(
     };
   }
 
-  const normalizedMemo = actual.memo.slice(0, 28);
-  if (normalizedMemo !== validation.normalized.memo) {
+  const expectedMemoType = validation.normalized.memoType ?? "text";
+  const normalizedMemo =
+    expectedMemoType === "text" ? actual.memo.slice(0, 28) : actual.memo;
+  if (actual.memoType !== expectedMemoType || normalizedMemo !== validation.normalized.memo) {
     return {
       ok: false,
       status: 403,

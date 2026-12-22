@@ -3,7 +3,11 @@ import { randomUUID } from "node:crypto";
 import { NextRequest } from "next/server";
 
 import { requireAuth } from "@/lib/auth/require-auth";
-import { decisionAmountStroops, evaluateDecision } from "@/lib/decision/engine";
+import {
+  buildPaymentComparisonFromQuoteInput,
+  decisionAmountStroops,
+  evaluateDecision,
+} from "@/lib/decision/engine";
 import { jsonWithRequestContext } from "@/lib/observability/http";
 import {
   getRequestLogContext,
@@ -182,6 +186,7 @@ export async function POST(request: NextRequest) {
                 destination: (body.paymentQuote || body.paymentQuoteInput)!.destination,
                 amountXLM: action.amountXLM,
                 memo: (body.paymentQuote || body.paymentQuoteInput)!.memo,
+                memoType: (body.paymentQuote || body.paymentQuoteInput)!.memoType,
                 actionId: action.id,
                 network: (body.paymentQuote || body.paymentQuoteInput)!.network,
               });

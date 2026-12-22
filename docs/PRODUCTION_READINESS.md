@@ -96,3 +96,57 @@ CI runs `check:production-readiness` against safe, non-secret fixtures to confir
 * **Valid fixture:** A configuration with `NODE_ENV=production`, `STORAGE_FALLBACK=database`, `WALLET_ALLOWLIST` set to explicit public keys, and a `JWT_SECRET` of at least 32 characters. The checker must exit `0`.
 * **Expected-failure fixture:** A configuration with `WALLET_ALLOWLIST=*`. The checker must exit non-zero, confirming the wildcard rule is enforced.
 * **Rules:** Fixtures must never contain real keys, tokens, or seed material. Any new fixture added to the repository must be clearly marked as a test fixture and documented alongside the CI job that consumes it.
+---
+
+## 9. Typed Memo Review Example
+
+The payment console shows the exact memo that will be submitted. The editor
+counts UTF-8 bytes and validates the selected Stellar memo type before a
+decision or build request is sent. Editing the type or value clears the prior
+review, so the operator must run the evaluation again.
+
+```text
+Memo type: Text
+Value:     café-é                                  (7 chars, 8 UTF-8 bytes)
+Counter:   8 / 28 bytes                            (valid)
+```
+
+A text memo at the limit (`"é".repeat(14)`) is accepted at 28 bytes. One more
+character is rejected before any request is made. Id memos accept a decimal
+uint64 value; hash and return memos require exactly 64 hex characters.
+Error messages and codes never include the memo text.
+
+## 10. Read-Only Migration Diagnostics Example
+
+Operators can open **Ops → Migration diagnostics** or call the admin-only route:
+
+```bash
+curl -s -H "cookie: fortexa_session=<operator-session>" \
+  http://localhost:3000/api/ops/migrations
+```
+
+Example response (revisions and counters only — no SQL, paths or connection
+details):
+
+```json
+{
+  "ok": true,
+  "report": {
+    "ready": false,
+    "readFailed": false,
+    "summary": { "applied": 2, "pending": 1, "unexpected": 1, "unreadable": 1 },
+    "applied": ["001_initial_storage", "002_agent_actions"],
+    "pending": ["005_audit_chain_sequence"],
+    "unexpected": ["999_from_a_newer_build"],
+    "unreadable": ["row 4 (unreadable revision value)"],
+    "diagnostics": [
+      "Unexpected revisions not in this build's registry: 999_from_a_newer_build",
+      "Unreadable revision entries: row 4 (unreadable revision value)",
+      "Pending revisions (not applied, no upgrade performed): 005_audit_chain_sequence"
+    ]
+  }
+}
+```
+
+Viewers receive `403`; unauthenticated requests receive `401`. The route and
+the dashboard only read the recorded revisions — they never run a migration.

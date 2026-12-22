@@ -80,6 +80,7 @@ export function generatePolicyDiff(
     "blockedDomains",
     "allowedTools",
     "blockedTools",
+    "memoRequiredDestinations",
   ];
 
   for (const field of arrayFields) {
@@ -151,6 +152,7 @@ export function groupDiffChanges(diff: PolicyDiff): Record<string, DiffChange[]>
     "Blocked Domains": [],
     "Allowed Tools": [],
     "Blocked Tools": [],
+    "Memo-required Destinations": [],
     Other: [],
   };
 
@@ -171,6 +173,8 @@ export function groupDiffChanges(diff: PolicyDiff): Record<string, DiffChange[]>
       grouped["Allowed Tools"].push(change);
     } else if (change.path.startsWith("blockedTools")) {
       grouped["Blocked Tools"].push(change);
+    } else if (change.path.startsWith("memoRequiredDestinations")) {
+      grouped["Memo-required Destinations"].push(change);
     } else {
       grouped["Other"].push(change);
     }
