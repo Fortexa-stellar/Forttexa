@@ -18,7 +18,7 @@ When a pull request changes security-sensitive behavior (any item marked **chang
 - None yet.
 
 ### Policy
-- None yet.
+- **[Added]** Read-only batch preflight (`POST /api/decision/preflight`, Console "Batch preflight"): operators evaluate up to 50 actions against one fixed policy and usage snapshot; no payment, usage, audit or policy write. Sanitized exports omit submitted content (`src/lib/decision/batch-preflight.ts`).
 
 ### Audit
 - None yet.

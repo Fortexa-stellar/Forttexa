@@ -164,6 +164,42 @@ Before committing a policy change, operators can dry-run the unsaved draft from 
 
 Simulation is strictly read-only: it never saves the policy and never consumes usage. Saving still happens only through `POST /api/policy`. See `src/lib/decision/simulate.ts` and `POST /api/policy/simulate`.
 
+### 6.1b Batch Preflight (Console)
+
+The Console's **Batch preflight** card lets an operator paste or load a local JSON file of independently evaluated actions and see each decision *without executing anything*. It is also available as `POST /api/decision/preflight` (operator role, rate limited).
+
+- **Input:** a JSON array of actions, or `{ "actions": [...] }`, using the same action shape as `/api/decision`. At most **50 rows** and **48 KiB**; larger input is refused (`413`) before any row is evaluated.
+- **Validation:** each malformed row is rejected with its zero-based `index`, a stable `row-N` reference and the failing field paths. Other rows are still evaluated.
+- **Evaluation:** every valid row runs through the same `evaluateDecision` engine as `/api/decision`, against one frozen policy and daily-usage snapshot. Rows do not see each other's spend, so reordering never changes an outcome. Repeated action ids are all evaluated and flagged with `duplicateOf`.
+- **Read-only:** no payment is built or submitted, no usage is consumed, no audit entry or policy is written.
+- **Filter and export:** filter by outcome in the UI, then **Export sanitized result**. The export carries the stable `row-N` reference, outcome, risk score and policy/finding codes only. Action ids, names, targets, domains, amounts, previews, metadata and free-text explanations are left out, and rejected rows keep their field paths, not their values.
+
+Example input (two valid rows and one malformed row, evaluated with the default policy and no spend recorded):
+
+```json
+[
+  { "id": "a1", "name": "Pay research API", "kind": "api_payment", "target": "research-pro:query", "domain": "api.safe-research.ai", "amountXLM": 18, "tool": "research-pro" },
+  { "id": "a2", "name": "Large transfer", "kind": "transfer", "target": "treasury:ops", "domain": "workers.fortexa-demo.stellar", "amountXLM": 180 },
+  { "id": "a3" }
+]
+```
+
+Expected sanitized export:
+
+```json
+{
+  "version": 1,
+  "summary": { "total": 3, "evaluated": 2, "rejected": 1, "counts": { "APPROVE": 1, "WARN": 0, "REQUIRE_APPROVAL": 1, "BLOCK": 0 } },
+  "rows": [
+    { "ref": "row-1", "index": 0, "decision": "APPROVE", "riskScore": 10, "requiresManualApproval": false, "triggeredPolicyCodes": [], "riskFindingCodes": [], "duplicateOf": [] },
+    { "ref": "row-2", "index": 1, "decision": "REQUIRE_APPROVAL", "riskScore": 24, "requiresManualApproval": true, "triggeredPolicyCodes": ["PER_TX_CAP_EXCEEDED"], "riskFindingCodes": ["LARGE_PAYMENT"], "duplicateOf": [] }
+  ],
+  "rejected": [{ "index": 2, "ref": "row-3", "errors": ["name", "kind", "target", "domain", "amountXLM"] }]
+}
+```
+
+See `src/lib/decision/batch-preflight.ts` and `src/components/batch-preflight-panel.tsx`.
+
 ### 6.2 Signed XDR Payment Path
 
 1. Evaluate action in `/console` with a **payment quote** (`paymentQuoteInput`: destination, optional memo, network). On `APPROVE`/`WARN`, Fortexa stores an immutable `paymentQuote` on the audit entry.
