@@ -79,7 +79,7 @@ export default async function SettingsPage({
           </div>
         </div>
       ) : null}
-      {activeTab === "scenarios" ? <ScenariosCatalog /> : null}
+      {activeTab === "scenarios" ? <ScenariosCatalog evaluations={scenarioEvaluations} /> : null}
       {activeTab === "ops" && opsMetricsSnapshot ? (
         <OpsDashboard initialMetrics={opsMetricsSnapshot} />
       ) : null}

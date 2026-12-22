@@ -9,6 +9,22 @@
 Fortexa is a **policy-controlled payment firewall for autonomous agent actions on Stellar**.
 It sits between agent intent and economic execution, applies governance/risk checks, and keeps an auditable decision trail.
 
+### Portable settings and scenario fixtures
+
+Preview a settings export in **Settings → Policies**. A reproducible portable example is:
+
+```bash
+npm run demo:scenarios -- --fixture=fixtures/scenarios-valid-mismatch.json
+```
+
+Expected output includes `fixture-match` with `Actual: APPROVE`, a mismatch for `fixture-wrong`, and exit status `1`. Malformed actions are rejected before engine evaluation:
+
+```bash
+npm run demo:scenarios -- --fixture=fixtures/scenarios-malformed-action.json
+# Output: INVALID: ... unknown enum / action.kind
+# Exit status: 1
+```
+
 This document reflects the **current implementation** in this repository.
 
 For security concerns, see [SECURITY.md](SECURITY.md). Do not report sensitive vulnerability details in public issues.

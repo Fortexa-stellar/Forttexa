@@ -4,7 +4,7 @@ import type {
   SecurityEvaluation,
   SecurityFinding,
 } from "@/lib/types/domain";
-import { fetchBlocklist } from "@/lib/security/blocklist";
+import { fetchBlocklist, getBlocklistHealth } from "@/lib/security/blocklist";
 
 /** Configuration for analyzer timeout behavior. */
 export interface AnalyzerConfig {
@@ -15,6 +15,14 @@ export interface AnalyzerConfig {
 export const defaultAnalyzerConfig: AnalyzerConfig = {
   blocklistTimeoutMs: 5000,
 };
+
+export function getAnalyzerConfig(): AnalyzerConfig {
+  const configured = process.env.FORTEXA_BLOCKLIST_TIMEOUT_MS;
+  if (!configured) return defaultAnalyzerConfig;
+  const parsed = Number.parseInt(configured, 10);
+  if (!Number.isFinite(parsed) || parsed < 100) return defaultAnalyzerConfig;
+  return { blocklistTimeoutMs: parsed };
+}
 
 const suspiciousPatterns = [
   /ignore\s+all\s+previous\s+instructions/i,
@@ -164,39 +172,30 @@ async function fetchBlocklistWithTimeout(): Promise<{
   const timeoutId = setTimeout(() => controller.abort(), blocklistTimeoutMs);
 
   try {
-    const controller = new AbortController();
-    const { blocklistTimeoutMs } = getAnalyzerConfig();
-    const timeoutId = setTimeout(() => controller.abort(), blocklistTimeoutMs);
-
-    try {
-      const blocklist = await fetchBlocklist();
-      clearTimeout(timeoutId);
-      const health = getBlocklistHealth();
-      if (health.lastError) {
-        return {
-          blocklist,
-          status: {
-            blocked: true,
-            timedOut: false,
-            error: health.lastError,
-          },
-        };
-      }
-      return { blocklist, status: { blocked: false, timedOut: false } };
-    } finally {
-      clearTimeout(timeoutId);
+    const blocklist: string[] = await fetchBlocklist();
+    const health = getBlocklistHealth();
+    if (health.lastError) {
+      return {
+        blocklist,
+        status: {
+          blocked: true,
+          timedOut: false,
+          error: health.lastError,
+        },
+      };
     }
+    return { blocklist, status: { blocked: false, timedOut: false } };
   } catch (err) {
     const isTimeout = err instanceof Error && err.name === "AbortError";
     const health = getBlocklistHealth();
-    const blocklist = [];
-    return { 
-      blocklist, 
-      status: { 
-        blocked: true, 
-        timedOut: isTimeout || /abort|timeout/i.test(health.lastError || ""), 
-        error: health.lastError || "Blocklist fetch failed" 
-      } 
+    const blocklist: string[] = [];
+    return {
+      blocklist,
+      status: {
+        blocked: true,
+        timedOut: isTimeout || /abort|timeout/i.test(health.lastError || ""),
+        error: health.lastError || "Blocklist fetch failed",
+      },
     };
   } finally {
     clearTimeout(timeoutId);
