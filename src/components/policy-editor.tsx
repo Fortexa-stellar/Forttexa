@@ -19,9 +19,19 @@ import {
   type PolicyFieldErrors,
   type PolicyValidationGate,
 } from "@/lib/policy/activation";
+import {
+  previewBulkEdit,
+  applyBulkEdit,
+  validSelectionsFor,
+  type BulkEdit,
+  type BulkEditResult,
+  type RuleListField,
+  RULE_LIST_FIELDS,
+} from "@/lib/policy/domain";
 import type { DecisionType, PolicyConfig } from "@/lib/types/domain";
 import { hasSensitiveField } from "@/lib/settings/save-safety";
 import { PolicyImportExport } from "@/components/policy-import-export";
+import { DestinationListEditor } from "@/components/destination-list-editor";
 import type { PolicyExport } from "@/lib/policy/import-export";
 
 type PolicyResponse = {
@@ -116,6 +126,19 @@ export function PolicyEditor({
   const [validationGate, setValidationGate] = useState<PolicyValidationGate>(INITIAL_POLICY_VALIDATION_GATE);
   const [serverNetworkMatches, setServerNetworkMatches] = useState<boolean | null>(null);
 
+  /** Per-list bulk selection, keyed by canonical destination. */
+  const [bulkSelections, setBulkSelections] = useState<Record<RuleListField, Set<string>>>(
+    () =>
+      Object.fromEntries(RULE_LIST_FIELDS.map((field) => [field, new Set()])) as Record<
+        RuleListField,
+        Set<string>
+      >,
+  );
+  /** The staged bulk edit awaiting apply. */
+  const [pendingEdit, setPendingEdit] = useState<BulkEdit | null>(null);
+  /** Preview result for the staged bulk edit. */
+  const [bulkPreview, setBulkPreview] = useState<BulkEditResult | null>(null);
+
   const sensitivePayload = hasSensitiveField(policy);
   const networkMismatch = !networkMatches || serverNetworkMatches === false;
   const writeDisabled = loading || sessionLoading || !isOperator;
@@ -130,6 +153,82 @@ export function PolicyEditor({
       allowedTools: textToList(allowedTools),
       blockedTools: textToList(blockedTools),
     };
+  }
+
+  /** Write a rule-list draft back to the corresponding textarea state. */
+  function setListFieldValues(field: RuleListField, values: string[]) {
+    const text = listToText(values);
+    switch (field) {
+      case "allowedDomains":
+        setAllowedDomains(text);
+        break;
+      case "blockedDomains":
+        setBlockedDomains(text);
+        break;
+      case "allowedTools":
+        setAllowedTools(text);
+        break;
+      case "blockedTools":
+        setBlockedTools(text);
+        break;
+    }
+  }
+
+  /** Clear selections that no longer exist in the given policy (policy switch). */
+  function clearInvalidSelections(nextPolicy: PolicyConfig) {
+    setBulkSelections((prev) => {
+      const next: Record<RuleListField, Set<string>> = { ...prev };
+      for (const field of RULE_LIST_FIELDS) {
+        next[field] = new Set(validSelectionsFor(nextPolicy, field, Array.from(prev[field] ?? [])));
+      }
+      return next;
+    });
+  }
+
+  /** Stage a bulk edit and compute its validation preview. */
+  function handleBulkPreview(edit: BulkEdit) {
+    if (!policy) return;
+    const draft = buildDraftPolicy(policy);
+    const result = previewBulkEdit(draft, edit);
+    setPendingEdit(edit);
+    setBulkPreview(result);
+  }
+
+  /** Apply the staged bulk edit to the draft and clear the staging state. */
+  function handleBulkApply() {
+    if (!policy || !pendingEdit) return;
+    const draft = buildDraftPolicy(policy);
+    const next = applyBulkEdit(draft, pendingEdit);
+
+    const touched = new Set<RuleListField>();
+    touched.add(pendingEdit.field);
+    if (pendingEdit.operation === "move" && pendingEdit.targetField) {
+      touched.add(pendingEdit.targetField);
+    }
+
+    for (const field of touched) {
+      setListFieldValues(field, next[field] as string[]);
+    }
+
+    setPendingEdit(null);
+    setBulkPreview(null);
+
+    // Clear selections for the touched lists now that the draft changed.
+    setBulkSelections((prev) => {
+      const nextSelections: Record<RuleListField, Set<string>> = { ...prev };
+      for (const field of touched) {
+        nextSelections[field] = new Set();
+      }
+      return nextSelections;
+    });
+
+    setStatus("Bulk edit applied to draft. Validate or save to persist.");
+  }
+
+  /** Revert the staged bulk edit without touching the draft. */
+  function handleBulkRevert() {
+    setPendingEdit(null);
+    setBulkPreview(null);
   }
 
   /** Serialized current draft — binds any validation result to the exact document it checked. */
@@ -159,6 +258,7 @@ export function PolicyEditor({
       setVersion(payload.version ?? null);
       setConflict(null);
       setValidationGate(INITIAL_POLICY_VALIDATION_GATE);
+      clearInvalidSelections(payload.policy);
       setStatus("Policy loaded.");
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Unexpected policy load error.");
@@ -202,6 +302,7 @@ export function PolicyEditor({
       setVersion(payload.version ?? null);
       setConflict(null);
       setValidationGate(INITIAL_POLICY_VALIDATION_GATE);
+      clearInvalidSelections(payload.policy);
       setStatus("Reloaded latest policy from server. Local edits discarded — please re-enter your changes.");
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Unexpected reload error.");
@@ -307,6 +408,7 @@ export function PolicyEditor({
       setBlockedTools(listToText(payload.policy.blockedTools));
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
+      clearInvalidSelections(payload.policy);
       setStatus(successStatus);
       resetActivationGate();
       await loadHistory();
@@ -528,6 +630,7 @@ export function PolicyEditor({
       setBlockedTools(listToText(payload.policy.blockedTools));
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
+      clearInvalidSelections(payload.policy);
       setRollbackPreview(null);
       setRollbackPreviewVersion(null);
       setRollbackPreviewStatus(null);
@@ -569,6 +672,7 @@ export function PolicyEditor({
       setBlockedTools(listToText(payload.policy.blockedTools));
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
+      clearInvalidSelections(payload.policy);
       setStatus("Policy imported successfully.");
       await loadHistory();
     } catch (error) {
@@ -678,58 +782,94 @@ export function PolicyEditor({
       </Card>
 
       <section className="grid gap-4 lg:grid-cols-2">
-        <Card>
-          <CardHeader>
-            <CardTitle>Allowed domains</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <textarea
-              className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
-              value={allowedDomains}
-              disabled={writeDisabled}
-              onChange={(event) => setAllowedDomains(event.target.value)}
-            />
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle>Blocked domains</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <textarea
-              className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
-              value={blockedDomains}
-              disabled={writeDisabled}
-              onChange={(event) => setBlockedDomains(event.target.value)}
-            />
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle>Allowed tools</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <textarea
-              className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
-              value={allowedTools}
-              disabled={writeDisabled}
-              onChange={(event) => setAllowedTools(event.target.value)}
-            />
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle>Blocked tools</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <textarea
-              className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
-              value={blockedTools}
-              disabled={writeDisabled}
-              onChange={(event) => setBlockedTools(event.target.value)}
-            />
-          </CardContent>
-        </Card>
+        <DestinationListEditor
+          field="allowedDomains"
+          label="Allowed domains"
+          values={textToList(allowedDomains)}
+          selected={bulkSelections.allowedDomains}
+          onSelectionChange={(next) =>
+            setBulkSelections((prev) => ({ ...prev, allowedDomains: next }))
+          }
+          disabled={writeDisabled}
+          pendingEdit={pendingEdit?.field === "allowedDomains" ? pendingEdit : null}
+          preview={
+            bulkPreview && pendingEdit?.field === "allowedDomains" ? bulkPreview : null
+          }
+          onPreviewEdit={handleBulkPreview}
+          onApplyEdit={handleBulkApply}
+          onRevertEdit={handleBulkRevert}
+          moveTargets={[
+            { field: "blockedDomains", label: "Blocked domains" },
+            { field: "allowedTools", label: "Allowed tools" },
+            { field: "blockedTools", label: "Blocked tools" },
+          ]}
+        />
+        <DestinationListEditor
+          field="blockedDomains"
+          label="Blocked domains"
+          values={textToList(blockedDomains)}
+          selected={bulkSelections.blockedDomains}
+          onSelectionChange={(next) =>
+            setBulkSelections((prev) => ({ ...prev, blockedDomains: next }))
+          }
+          disabled={writeDisabled}
+          pendingEdit={pendingEdit?.field === "blockedDomains" ? pendingEdit : null}
+          preview={
+            bulkPreview && pendingEdit?.field === "blockedDomains" ? bulkPreview : null
+          }
+          onPreviewEdit={handleBulkPreview}
+          onApplyEdit={handleBulkApply}
+          onRevertEdit={handleBulkRevert}
+          moveTargets={[
+            { field: "allowedDomains", label: "Allowed domains" },
+            { field: "allowedTools", label: "Allowed tools" },
+            { field: "blockedTools", label: "Blocked tools" },
+          ]}
+        />
+        <DestinationListEditor
+          field="allowedTools"
+          label="Allowed tools"
+          values={textToList(allowedTools)}
+          selected={bulkSelections.allowedTools}
+          onSelectionChange={(next) =>
+            setBulkSelections((prev) => ({ ...prev, allowedTools: next }))
+          }
+          disabled={writeDisabled}
+          pendingEdit={pendingEdit?.field === "allowedTools" ? pendingEdit : null}
+          preview={
+            bulkPreview && pendingEdit?.field === "allowedTools" ? bulkPreview : null
+          }
+          onPreviewEdit={handleBulkPreview}
+          onApplyEdit={handleBulkApply}
+          onRevertEdit={handleBulkRevert}
+          moveTargets={[
+            { field: "allowedDomains", label: "Allowed domains" },
+            { field: "blockedDomains", label: "Blocked domains" },
+            { field: "blockedTools", label: "Blocked tools" },
+          ]}
+        />
+        <DestinationListEditor
+          field="blockedTools"
+          label="Blocked tools"
+          values={textToList(blockedTools)}
+          selected={bulkSelections.blockedTools}
+          onSelectionChange={(next) =>
+            setBulkSelections((prev) => ({ ...prev, blockedTools: next }))
+          }
+          disabled={writeDisabled}
+          pendingEdit={pendingEdit?.field === "blockedTools" ? pendingEdit : null}
+          preview={
+            bulkPreview && pendingEdit?.field === "blockedTools" ? bulkPreview : null
+          }
+          onPreviewEdit={handleBulkPreview}
+          onApplyEdit={handleBulkApply}
+          onRevertEdit={handleBulkRevert}
+          moveTargets={[
+            { field: "allowedDomains", label: "Allowed domains" },
+            { field: "blockedDomains", label: "Blocked domains" },
+            { field: "allowedTools", label: "Allowed tools" },
+          ]}
+        />
       </section>
 
         <PolicyImportExport
