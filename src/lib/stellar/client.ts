@@ -18,10 +18,45 @@ export function getHorizonServer() {
 }
 
 export async function getNativeBalance(publicKey: string) {
+  return (await getNativeAccountSnapshot(publicKey)).balance;
+}
+
+export type NativeAccountSnapshot = {
+  publicKey: string;
+  balance: string;
+  baseReserveStroops: string;
+  subentryCount: number;
+  numSponsoring: number;
+  numSponsored: number;
+  buyingLiabilities: string;
+  sellingLiabilities: string;
+  fetchedAt: string;
+};
+
+/** Loads the account inputs used for a spendable-balance estimate. */
+export async function getNativeAccountSnapshot(publicKey: string): Promise<NativeAccountSnapshot> {
   const server = getHorizonServer();
-  const account = await server.loadAccount(publicKey);
+  const [account, root] = await Promise.all([server.loadAccount(publicKey), server.root()]);
+  const rootReserve = (root as unknown as { base_reserve_in_stroops?: string | number }).base_reserve_in_stroops;
   const native = account.balances.find((balance) => balance.asset_type === "native");
-  return native?.balance ?? "0";
+  const nativeRecord = native as
+    | (typeof account.balances[number] & {
+        buying_liabilities?: string;
+        selling_liabilities?: string;
+      })
+    | undefined;
+
+  return {
+    publicKey,
+    balance: nativeRecord?.balance ?? "0",
+    baseReserveStroops: (rootReserve ?? "5000000").toString(),
+    subentryCount: account.subentry_count ?? 0,
+    numSponsoring: account.num_sponsoring ?? 0,
+    numSponsored: account.num_sponsored ?? 0,
+    buyingLiabilities: nativeRecord?.buying_liabilities ?? "0",
+    sellingLiabilities: nativeRecord?.selling_liabilities ?? "0",
+    fetchedAt: new Date().toISOString(),
+  };
 }
 
 export async function buildUnsignedPaymentTransaction(request: StellarPaymentRequest, sourcePublicKey: string) {
