@@ -22,15 +22,27 @@ import {
   policySectionId,
   serializePolicyDraft,
   summaryNavigationTarget,
-  validationSummaryMatchesDraft,
   INITIAL_POLICY_VALIDATION_GATE,
   type PolicyEditorTarget,
   type PolicyFieldErrors,
   type PolicyValidationGate,
   type ValidationSummaryEntry,
 } from "@/lib/policy/activation";
+import {
+  findPolicyConflicts,
+  policyRowRange,
+  removePolicyRow,
+  type PolicyConflictOccurrence,
+  type PolicyListDraft,
+} from "@/lib/policy/conflicts";
 import type { DecisionType, PolicyConfig } from "@/lib/types/domain";
 import { hasSensitiveField } from "@/lib/settings/save-safety";
+import {
+  POLICY_CONFLICTS_TITLE_ID,
+  POLICY_LIST_LABELS,
+  PolicyConflicts,
+  policyListInputId,
+} from "@/components/policy-conflicts";
 import { PolicyImportExport } from "@/components/policy-import-export";
 import type { PolicyExport } from "@/lib/policy/import-export";
 
@@ -56,6 +68,13 @@ type PolicyConflictState = {
   currentVersion: number;
   currentUpdatedAt: string | null;
   message: string;
+};
+
+/** A conflict removal and the field text on both sides of it. */
+type ConflictRemoval = {
+  occurrence: PolicyConflictOccurrence;
+  before: string;
+  after: string;
 };
 
 type PolicyHistoryEntry = {
@@ -138,9 +157,14 @@ export function PolicyEditor({
     hours: true,
     memoDestinations: true,
   });
-  // Mutable sequence box: lets the latest validation request win and lets an
-  // older response detect that it is stale when it resolves.
-  const [validationTracker] = useState(() => ({ seq: 0 }));
+  // Mutable box: lets the latest validation request win, and lets a response
+  // detect that the draft changed (for example, a conflicting row was removed)
+  // while validation was in flight.
+  const [validationTracker] = useState<{ seq: number; latestDraftKey: string | null }>({
+    seq: 0,
+    latestDraftKey: null,
+  });
+  const [conflictRemoval, setConflictRemoval] = useState<ConflictRemoval | null>(null);
 
   const sensitivePayload = hasSensitiveField(policy);
   const networkMismatch = !networkMatches || serverNetworkMatches === false;
@@ -165,12 +189,61 @@ export function PolicyEditor({
   const activateBlocked = draftIsBlockedByFailedValidation(validationGate, currentDraftKey);
   /** Activation is only possible after the validate route accepted this exact draft. */
   const activateUnlocked = canActivateDraft(validationGate, currentDraftKey);
+  /** A result for an earlier draft says nothing about this one, so it is not shown. */
+  const visibleValidationGate =
+    validationGate.draftKey === currentDraftKey ? validationGate : INITIAL_POLICY_VALIDATION_GATE;
 
-  /** Error summary bound to the validated draft; stale summaries are hidden. */
-  const validationSummary = policy ? buildValidationSummary(validationGate, policy) : [];
-  const summaryBoundToDraft = validationSummaryMatchesDraft(validationGate, currentDraftKey);
-  const summaryIsStale =
-    validationGate.status === "invalid" && !summaryBoundToDraft && validationGate.draftKey !== null;
+  const listDraft: PolicyListDraft = { allowedDomains, blockedDomains, allowedTools, blockedTools };
+  const listSetters = {
+    allowedDomains: setAllowedDomains,
+    blockedDomains: setBlockedDomains,
+    allowedTools: setAllowedTools,
+    blockedTools: setBlockedTools,
+  };
+  const listConflicts = findPolicyConflicts(listDraft);
+  /** Undo is only offered while the field is untouched, so it can never drop later edits. */
+  const undoableRemoval =
+    conflictRemoval && listDraft[conflictRemoval.occurrence.field] === conflictRemoval.after ? conflictRemoval : null;
+
+  function jumpToOccurrence({ field, row }: PolicyConflictOccurrence) {
+    setOpenSections((prev) => ({ ...prev, [field]: true }));
+    const input = document.getElementById(policyListInputId(field)) as HTMLTextAreaElement | null;
+    if (!input) return;
+
+    // A disabled field cannot take focus, so read-only viewers land on its container.
+    if (input.disabled) {
+      input.parentElement?.focus();
+    } else {
+      input.focus();
+    }
+    const { start, end } = policyRowRange(listDraft[field], row);
+    input.setSelectionRange(start, end);
+    input.scrollTop = (input.scrollHeight / listDraft[field].split("\n").length) * row;
+  }
+
+  function removeOccurrence(occurrence: PolicyConflictOccurrence) {
+    if (writeDisabled) return;
+
+    const before = listDraft[occurrence.field];
+    const after = removePolicyRow(before, occurrence.row);
+    listSetters[occurrence.field](after);
+    setConflictRemoval({ occurrence, before, after });
+    // The pressed button disappears with its row; keep keyboard focus in the panel.
+    document.getElementById(POLICY_CONFLICTS_TITLE_ID)?.focus();
+  }
+
+  function undoRemoval() {
+    if (writeDisabled || !undoableRemoval) return;
+
+    listSetters[undoableRemoval.occurrence.field](undoableRemoval.before);
+    setConflictRemoval(null);
+    document.getElementById(POLICY_CONFLICTS_TITLE_ID)?.focus();
+  }
+
+  // Keep the latest draft key readable by an in-flight validation response.
+  validationTracker.latestDraftKey = currentDraftKey;
+  /** Error summary for the visible gate; stale validation results are hidden. */
+  const validationSummary = policy ? buildValidationSummary(visibleValidationGate, policy) : [];
 
   function isSectionOpen(section: string): boolean {
     return openSections[section] ?? true;
@@ -401,7 +474,7 @@ export function PolicyEditor({
         if (payload.details?.fieldErrors) {
           setValidationGate({
             status: "invalid",
-            draftKey: null,
+            draftKey: serializePolicyDraft(nextPolicy),
             errors: [],
             fieldErrors: payload.details.fieldErrors,
           });
@@ -451,15 +524,16 @@ export function PolicyEditor({
         body: JSON.stringify({ policy: buildDraftPolicy(policy) }),
       });
       const payload = (await response.json().catch(() => ({}))) as unknown;
-      // Discard an out-of-order response: only the latest validation may update the gate.
-      if (requestSeq !== validationTracker.seq) {
+      // Discard stale responses: a newer request or any draft edit (for example,
+      // removing a conflicting row) invalidates this result.
+      if (requestSeq !== validationTracker.seq || draftKey !== validationTracker.latestDraftKey) {
         return false;
       }
       const gate = applyValidateResponse(draftKey, response.ok, payload);
       setValidationGate(gate);
       return gate.status === "valid";
     } catch (error) {
-      if (requestSeq !== validationTracker.seq) {
+      if (requestSeq !== validationTracker.seq || draftKey !== validationTracker.latestDraftKey) {
         return false;
       }
       const gate = applyValidateResponse(draftKey, false, {
@@ -878,7 +952,6 @@ export function PolicyEditor({
             key={field.key}
             id={policySectionId(field.key)}
             data-section={field.key}
-            aria-label={field.title}
           >
             <Card>
               <CardHeader>
@@ -895,10 +968,14 @@ export function PolicyEditor({
                   </Button>
                 </div>
               </CardHeader>
-              <CardContent hidden={!isSectionOpen(field.key)}>
+              <CardContent
+                hidden={!isSectionOpen(field.key)}
+                tabIndex={-1}
+                className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+              >
                 <textarea
-                  id={policyFieldControlId(field.key)}
-                  aria-label={field.title}
+                  id={policyListInputId(field.key)}
+                  aria-label={POLICY_LIST_LABELS[field.key]}
                   className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
                   value={field.value}
                   disabled={writeDisabled}
@@ -1036,6 +1113,15 @@ export function PolicyEditor({
           </CardContent>
         </Card>
       </section>
+
+      <PolicyConflicts
+        conflicts={listConflicts}
+        canEdit={!writeDisabled}
+        removed={undoableRemoval?.occurrence ?? null}
+        onJump={jumpToOccurrence}
+        onRemove={removeOccurrence}
+        onUndo={undoRemoval}
+      />
 
         <PolicyImportExport
           currentPolicy={policy}
@@ -1251,14 +1337,14 @@ export function PolicyEditor({
         <Button variant="outline" onClick={loadHistory} disabled={loading}>Reload History</Button>
       </div>
 
-      {validationGate.status === "valid" ? (
+      {visibleValidationGate.status === "valid" ? (
         <Alert className="border-emerald-500/40 bg-emerald-500/10" data-testid="policy-validation-status">
           <AlertTitle>Draft validated</AlertTitle>
           <AlertDescription>
             The validate route accepted this exact document. Activation is unlocked until you edit the draft.
           </AlertDescription>
         </Alert>
-      ) : validationGate.status === "invalid" ? (
+      ) : visibleValidationGate.status === "invalid" ? (
         <Alert className="border-red-500/40 bg-red-500/10" data-testid="policy-validation-status">
           <AlertTitle>Validation failed — activation is disabled</AlertTitle>
           <AlertDescription>
@@ -1266,35 +1352,28 @@ export function PolicyEditor({
               The validate route rejected this draft. Select an error below to open its section and focus
               the affected control. Server messages are shown unmodified.
             </p>
-            {summaryIsStale ? (
-              <p className="mt-2 text-sm" data-testid="policy-validation-stale">
-                This draft changed after validation. Validate again to refresh the error summary for the
-                current draft.
-              </p>
-            ) : (
-              <ul className="mt-2 space-y-1" data-testid="policy-validation-summary">
-                {validationSummary.map((entry, index) => (
-                  <li key={`${entry.path ?? "error"}-${index}`}>
-                    <button
-                      type="button"
-                      data-testid={`validation-error-${index}`}
-                      data-validation-error-index={index}
-                      data-error-path={entry.path ?? ""}
-                      className="w-full rounded px-2 py-1 text-left font-mono text-xs break-words hover:bg-red-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring))]"
-                      onClick={() => navigateToValidationError(entry)}
-                      onKeyDown={(event) => handleSummaryKeyDown(event, index)}
-                    >
-                      {entry.display}
-                      <span className="ml-2 font-sans text-[10px] uppercase tracking-wide text-red-300/80">
-                        {entry.target.kind === "unknown"
-                          ? "Unmapped field"
-                          : `Go to ${entry.target.sectionId}`}
-                      </span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
+            <ul className="mt-2 space-y-1" data-testid="policy-validation-summary">
+              {validationSummary.map((entry, index) => (
+                <li key={`${entry.path ?? "error"}-${index}`}>
+                  <button
+                    type="button"
+                    data-testid={`validation-error-${index}`}
+                    data-validation-error-index={index}
+                    data-error-path={entry.path ?? ""}
+                    className="w-full rounded px-2 py-1 text-left font-mono text-xs break-words hover:bg-red-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring))]"
+                    onClick={() => navigateToValidationError(entry)}
+                    onKeyDown={(event) => handleSummaryKeyDown(event, index)}
+                  >
+                    {entry.display}
+                    <span className="ml-2 font-sans text-[10px] uppercase tracking-wide text-red-300/80">
+                      {entry.target.kind === "unknown"
+                        ? "Unmapped field"
+                        : `Go to ${entry.target.sectionId}`}
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
           </AlertDescription>
         </Alert>
       ) : null}

@@ -515,10 +515,8 @@ describe("PolicyEditor validation error navigation", () => {
     // Edit the draft: the failed gate no longer applies to this exact document.
     states[1] = "edited.example.com";
     const tree = renderEditor();
+    expect(findByTestId(tree, "policy-validation-status")).toBeUndefined();
     expect(findByTestId(tree, "policy-validation-summary")).toBeUndefined();
-    expect(treeText(findByTestId(tree, "policy-validation-stale"))).toContain(
-      "changed after validation",
-    );
     expect(findByTestId(tree, "activate-policy-button")?.props?.disabled).toBe(true);
   });
 

@@ -14,7 +14,9 @@ verbatim.
 
 - **Typed field index**: maps field paths to `{ sectionId, controlId, kind }`.
   Known fields, `allowedHours.start`/`allowedHours.end`, rule lists, and each
-  repeated `memoRequiredDestinations.N` row have control targets.
+  repeated `memoRequiredDestinations.N` row have control targets. Rule lists use
+  the shared `policy-list-<field>` ids so validation entries and the conflict
+  navigation controls focus the same list field.
 - **Removed rows**: a repeated destination path whose row was removed (for
   example `memoRequiredDestinations.2` when only row `0` exists) resolves to the
   list section so the author can find or re-add the row.
@@ -27,9 +29,11 @@ verbatim.
   section visibility through accessible `aria-expanded`/`aria-controls` buttons.
 - **Bound to the validated draft**: the summary is computed for the draft key the
   validate route accepted. Editing the draft hides the stale summary until the
-  draft is validated again. An older/out-of-order validate response is discarded
-  so it cannot overwrite the newer gate. Activation still requires the exact
-  validated draft (`canActivateDraft`) and stays blocked after a failure.
+  draft is validated again. An older/out-of-order validate response is discarded,
+  and a response whose draft changed while validation was in flight (for example,
+  after a conflicting row was removed) is also discarded so it cannot reactivate
+  that old draft. Activation still requires the exact validated draft
+  (`canActivateDraft`) and stays blocked after a failure.
 - Server messages are never rewritten; `display` is `path: message` exactly as
   the API returned it.
 
@@ -119,4 +123,6 @@ the draft, yet its server message is kept exactly as returned.
 paths, verbatim messages, draft binding and keyboard navigation targets.
 `src/components/policy-editor.test.tsx` covers the rendered summary, section
 opening, control focus, stale-draft hiding and discarding an out-of-order
-validation response.
+validation response. `src/components/policy-conflicts.test.ts` covers conflict
+row focus, undo, and discarding a validation response after a row is removed in
+flight.

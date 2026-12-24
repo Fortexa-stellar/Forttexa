@@ -181,8 +181,20 @@ export interface PolicyEditorFieldIndex {
   resolve(path: string): PolicyEditorTarget;
 }
 
+const LIST_FIELD_NAMES = [
+  "allowedDomains",
+  "blockedDomains",
+  "allowedTools",
+  "blockedTools",
+] as const;
+
 /** Stable DOM id for the editor control that edits `path`. */
 export function policyFieldControlId(path: string): string {
+  // Rule-list textareas use the shared list input id so the validation summary
+  // and the conflict navigation controls focus the same element.
+  if ((LIST_FIELD_NAMES as readonly string[]).includes(path)) {
+    return `policy-list-${path}`;
+  }
   return `policy-field-${path.replace(/[^A-Za-z0-9_-]+/g, "-")}`;
 }
 
@@ -190,13 +202,6 @@ export function policyFieldControlId(path: string): string {
 export function policySectionId(section: PolicyEditorSectionId): string {
   return `policy-section-${section}`;
 }
-
-const LIST_FIELD_NAMES = [
-  "allowedDomains",
-  "blockedDomains",
-  "allowedTools",
-  "blockedTools",
-] as const;
 
 const CONTROL_FIELDS: Array<{ path: string; sectionId: PolicyEditorSectionId }> = [
   { path: "perTxCapXLM", sectionId: "limits" },

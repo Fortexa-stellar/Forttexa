@@ -131,7 +131,12 @@ describe("policy editor validation index and error summary", () => {
       controlId: policyFieldControlId("perTxCapXLM"),
       kind: "control",
     });
-    expect(index.resolve("allowedDomains").sectionId).toBe("allowedDomains");
+    expect(index.resolve("allowedDomains")).toEqual({
+      path: "allowedDomains",
+      sectionId: "allowedDomains",
+      controlId: "policy-list-allowedDomains",
+      kind: "control",
+    });
     expect(index.resolve("allowedHours.start")).toEqual({
       path: "allowedHours.start",
       sectionId: "hours",
