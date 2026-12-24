@@ -14,6 +14,19 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import type { PolicyConfig } from "@/lib/types/domain";
 
+async function loadCoverage(): Promise<ScenarioCoverageMatrix> {
+  const response = await fetch("/api/policy", { cache: "no-store" });
+  const payload = await response.json() as { policy?: PolicyConfig; version?: number };
+  if (!response.ok || !payload.policy || typeof payload.version !== "number") {
+    throw new Error("Active policy snapshot unavailable.");
+  }
+  return buildScenarioCoverageMatrix({
+    policy: payload.policy,
+    policyVersion: payload.version,
+    scenarios: demoScenarios,
+  });
+}
+
 export function ScenariosCatalog({
   evaluations = [],
 }: {
@@ -27,26 +40,19 @@ export function ScenariosCatalog({
 
   const latestRequest = useRef(0);
 
-  async function refreshCoverage() {
+  function refreshCoverage() {
     const request = ++latestRequest.current;
-    try {
-      const response = await fetch("/api/policy", { cache: "no-store" });
-      const payload = await response.json() as { policy?: PolicyConfig; version?: number };
-      if (!response.ok || !payload.policy || typeof payload.version !== "number") {
-        throw new Error("Active policy snapshot unavailable.");
-      }
-      const next = await buildScenarioCoverageMatrix({
-        policy: payload.policy,
-        policyVersion: payload.version,
-        scenarios: demoScenarios,
-      });
-      if (request !== latestRequest.current) return;
-      setMatrix(next);
-      setMatrixStatus(`Coverage for policy v${next.policyVersion}`);
-    } catch (error) {
-      if (request !== latestRequest.current) return;
-      setMatrixStatus(error instanceof Error ? error.message : "Coverage refresh failed.");
-    }
+    void loadCoverage().then(
+      (next) => {
+        if (request !== latestRequest.current) return;
+        setMatrix(next);
+        setMatrixStatus(`Coverage for policy v${next.policyVersion}`);
+      },
+      (error: unknown) => {
+        if (request !== latestRequest.current) return;
+        setMatrixStatus(error instanceof Error ? error.message : "Coverage refresh failed.");
+      },
+    );
   }
 
   useEffect(() => {
