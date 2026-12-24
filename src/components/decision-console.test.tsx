@@ -108,11 +108,11 @@ const STEP = 0;
 const DESTINATION_SLOT = 3;
 const EXECUTE_AMOUNT = 4;
 const DECISION_DATA = 5;
-const AUDIT_ENTRY_ID = 8;
-const BUILD_AUTHORIZATION = 9;
-const QUOTE_EXPIRES_AT = 10;
-const UNSIGNED_XDR_SLOT = 14;
-const SIGNED_XDR_SLOT = 15;
+const AUDIT_ENTRY_ID = 6;
+const BUILD_AUTHORIZATION = 7;
+const QUOTE_EXPIRES_AT = 8;
+const UNSIGNED_XDR_SLOT = 12;
+const SIGNED_XDR_SLOT = 13;
 
 const fetchMock = vi.fn();
 global.fetch = fetchMock;

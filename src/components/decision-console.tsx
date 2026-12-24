@@ -181,8 +181,6 @@ export function DecisionConsole() {
   const [destination, setDestination] = useState(process.env.NEXT_PUBLIC_STELLAR_DESTINATION ?? "");
   const [executeAmount, setExecuteAmount] = useState("");
   const [decisionData, setDecisionData] = useState<DecisionApiResponse | null>(null);
-  const [evaluationError, setEvaluationError] = useState<string | null>(null);
-  const [evaluationId, setEvaluationId] = useState(0);
   const [authorizedAuditEntryId, setAuthorizedAuditEntryId] = useState<string | null>(null);
   const [paymentBuildAuthorization, setPaymentBuildAuthorization] = useState<string | null>(null);
   const [paymentQuoteExpiresAt, setPaymentQuoteExpiresAt] = useState<string | null>(null);
@@ -352,25 +350,19 @@ export function DecisionConsole() {
       const payload = (await response.json()) as DecisionApiResponse | { error: string };
       if (!response.ok || "error" in payload) {
         const err = "error" in payload ? payload.error : "Decision evaluation failed.";
-        setEvaluationError(err);
-        setEvaluationId((id) => id + 1);
         setMessage(err);
         pushToast("error", err);
         return;
       }
 
       resetPreparedXdr();
-      setEvaluationError(null);
       setDecisionData(payload);
-      setEvaluationId((id) => id + 1);
       setAuthorizedAuditEntryId(payload.auditEntry.id);
       setMessage("Decision recorded in audit trail.");
       pushToast("success", "Evaluation complete.");
       setStep(payload.result.decision === "REQUIRE_APPROVAL" ? 3 : payload.result.decision === "BLOCK" ? 2 : 4);
     } catch (error) {
       const err = error instanceof Error ? error.message : "Unexpected failure.";
-      setEvaluationError(err);
-      setEvaluationId((id) => id + 1);
       setMessage(err);
       pushToast("error", err);
     } finally {
@@ -745,11 +737,7 @@ export function DecisionConsole() {
               Run evaluation
             </Button>
 
-            <DecisionResultView
-              result={decisionData?.result}
-              evaluationId={evaluationId}
-              error={evaluationError}
-            />
+            <DecisionResultView result={decisionData?.result} />
 
             <div className="flex justify-between">
               <Button variant="ghost" onClick={() => setStep(1)} className="gap-2">
@@ -773,11 +761,7 @@ export function DecisionConsole() {
           <CardContent className="space-y-4">
             {decisionData ? (
               <>
-                <DecisionResultView
-                  result={decisionData.result}
-                  evaluationId={evaluationId}
-                  error={evaluationError}
-                />
+                <DecisionResultView result={decisionData.result} />
                 <Button onClick={() => runDecision(true)} disabled={writeDisabled || !canHumanApprove} className="w-full">
                   Approve & continue
                 </Button>

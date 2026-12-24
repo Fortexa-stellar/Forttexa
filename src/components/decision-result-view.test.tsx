@@ -72,23 +72,6 @@ describe("DecisionResultView", () => {
     expect(html).not.toContain("APPROVE");
   });
 
-  it("surfaces a failed evaluation instead of a stale decision", () => {
-    const html = renderToStaticMarkup(
-      <DecisionResultView result={allowFixture} evaluationId={2} error="Horizon unreachable" />,
-    );
-    expect(html).toContain('data-testid="decision-error"');
-    expect(html).toContain("Horizon unreachable");
-    expect(html).not.toContain('data-decision="APPROVE"');
-  });
-
-  it("includes a polite live region even when an evaluation fails", () => {
-    const html = renderToStaticMarkup(
-      <DecisionResultView result={null} error="Evaluation failed" />,
-    );
-    expect(html).toContain('aria-live="polite"');
-    expect(html).toContain('data-testid="decision-error"');
-  });
-
   it("leaves text without secrets unchanged", () => {
     expect(redactVisibleReason("Domain api.example.com matched rule R-7.")).toBe(
       "Domain api.example.com matched rule R-7.",

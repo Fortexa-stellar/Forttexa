@@ -1,5 +1,4 @@
 import { DecisionBadge } from "@/components/decision-badge";
-import { useEffect, useRef } from "react";
 
 export type EngineDecisionResult = {
   decision: "APPROVE" | "WARN" | "REQUIRE_APPROVAL" | "BLOCK";
@@ -50,116 +49,16 @@ export function engineReasonCodes(result: EngineDecisionResult): string[] {
 }
 
 /**
- * A concise, screen-reader friendly status for each engine decision. The live
- * region below announces it once per evaluation, not on every re-render.
- */
-function decisionLiveStatus(decision: EngineDecisionResult["decision"]): string {
-  switch (decision) {
-    case "APPROVE":
-      return "Decision approved. Action is allowed.";
-    case "WARN":
-      return "Decision warning. Action carries risk.";
-    case "BLOCK":
-      return "Decision blocked. Action is not allowed.";
-    case "REQUIRE_APPROVAL":
-      return "Decision requires approval. Operator confirmation needed.";
-    default:
-      return `Decision ${decision}.`;
-  }
-}
-
-export type DecisionResultViewProps = {
-  result: EngineDecisionResult | null | undefined;
-  /**
-   * Identity of the evaluation attempt that produced the current outcome. It
-   * changes for every attempt - including two attempts that return the same
-   * decision - so each evaluation is announced. Falls back to the `result`
-   * object identity when omitted.
-   */
-  evaluationId?: number | string;
-  /**
-   * Message for a failed evaluation attempt. When present it is surfaced in
-   * place of any previous decision, so a failure is never masked by a stale
-   * allow or block.
-   */
-  error?: string | null;
-};
-
-type AnnouncedOutcome = {
-  evaluationId: number | string | undefined;
-  result: EngineDecisionResult | null | undefined;
-  error: string | null | undefined;
-};
-
-/**
  * A view of the engine decision: decision, rule ids and reason codes are shown
  * unchanged, only secret material in free text is redacted. A missing result
- * renders the empty state, never an allow. A failed evaluation is surfaced
- * explicitly instead of leaving a previous decision on screen.
+ * renders the empty state, never an allow.
  */
-export function DecisionResultView({ result, evaluationId, error }: DecisionResultViewProps) {
-  const liveRegion = useRef<HTMLDivElement>(null);
-  const announced = useRef<AnnouncedOutcome>({
-    evaluationId: undefined,
-    result: undefined,
-    error: undefined,
-  });
-
-  // Depend on the evaluation identity and the raw outcome, not the decision
-  // alone, so two consecutive evaluations with the same decision and a failed
-  // evaluation after a success each re-announce instead of being swallowed.
-  useEffect(() => {
-    const liveEl = liveRegion.current;
-    const previous = announced.current;
-    const isSameOutcome =
-      previous.evaluationId === evaluationId &&
-      previous.result === result &&
-      previous.error === error;
-    if (isSameOutcome) return;
-
-    announced.current = { evaluationId, result, error };
-
-    if (!liveEl) return;
-    if (error) {
-      liveEl.textContent = `Decision evaluation failed. ${redactVisibleReason(error)}`;
-      return;
-    }
-    if (!result?.decision) {
-      liveEl.textContent = "";
-      return;
-    }
-    liveEl.textContent = decisionLiveStatus(result.decision);
-  }, [evaluationId, result, error]);
-
-  const liveStatusRegion = (
-    <div
-      ref={liveRegion}
-      id="fortexa-decision-live-status"
-      aria-live="polite"
-      aria-atomic="true"
-      className="sr-only"
-    ></div>
-  );
-
-  if (error) {
-    return (
-      <div className="space-y-4 rounded-xl border border-rose-500/40 p-5">
-        {liveStatusRegion}
-        <p data-testid="decision-error" className="text-sm text-rose-300">
-          {redactVisibleReason(error)}
-        </p>
-      </div>
-    );
-  }
-
+export function DecisionResultView({ result }: { result: EngineDecisionResult | null | undefined }) {
   if (!result || !result.decision) {
     return (
-      <div>
-        {liveStatusRegion}
-        <p data-testid="decision-empty" className="text-sm text-[hsl(var(--muted-foreground))]">
-          No engine decision yet. Run an evaluation to see the result.
-        </p>
-      </div>
+      <p data-testid="decision-empty" className="text-sm text-[hsl(var(--muted-foreground))]">
+        No engine decision yet. Run an evaluation to see the result.
+      </p>
     );
   }
 
@@ -168,8 +67,6 @@ export function DecisionResultView({ result, evaluationId, error }: DecisionResu
 
   return (
     <div className="space-y-4 rounded-xl border border-[hsl(var(--border))] p-5">
-      {/* Live status announced to screen readers on every evaluation. */}
-      {liveStatusRegion}
       <div className="flex items-center justify-between">
         <span data-testid="decision-value" data-decision={result.decision}>
           <DecisionBadge decision={result.decision} />
