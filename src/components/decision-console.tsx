@@ -12,6 +12,7 @@ import {
   RefreshCcw,
 } from "lucide-react";
 
+import { AllowanceEstimatePanel } from "@/components/allowance-estimate-panel";
 import { BatchPreflightPanel } from "@/components/batch-preflight-panel";
 import { DecisionBadge } from "@/components/decision-badge";
 import { DecisionResultView, type EngineDecisionResult } from "@/components/decision-result-view";
@@ -503,6 +504,12 @@ export function DecisionConsole() {
         </Alert>
       ) : null}
 
+      {/* Read-only allowance estimate: shown only before a decision has been recorded,
+          because a recorded decision has already consumed usage. Advisory; the
+          decision engine stays authoritative. */}
+      {step <= 2 && !decisionData && activeAction ? (
+        <AllowanceEstimatePanel amount={String(activeAction.amountXLM)} />
+      ) : null}
       <BatchPreflightPanel disabled={sessionLoading || !isOperator} />
 
       {/* Step 1: Intent */}
