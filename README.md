@@ -362,6 +362,7 @@ npm run test:watch
 npm run check:production-readiness
 npm run check:env-duplicates
 npm run demo:scenarios
+npm run scenario:minimize
 npm run db:migrate
 ```
 
@@ -391,6 +392,89 @@ Run the standalone demo runner (prints expected vs actual for every seeded scena
 ```bash
 npm run demo:scenarios
 ```
+
+### Replaying daily spend offline
+
+`src/lib/decision/replay.ts` replays an ordered list of sample actions against one policy and one initial usage snapshot. It is bounded to 100 actions, calls the shared `evaluateDecision` engine for every step, and carries spend forward using the same rule the live `/api/decision` route applies: `APPROVE` and `WARN` consume the amount plus one tool call, while `BLOCK` and `REQUIRE_APPROVAL` consume nothing.
+
+Every step reports its decision, the allowance before and after the action, the isolated usage snapshot it ran against, and whether spend was applied. The report also names the first restrictive outcome (`BLOCK` or `REQUIRE_APPROVAL`). The runner is pure: it never reads or writes stored usage, so a replay cannot change saved state. Use a policy with `allowedHours` removed for fully reproducible results, because the shared engine reads the wall clock when the window is configured.
+
+```ts
+import { runDailySpendReplay } from "@/lib/decision/replay";
+
+const report = await runDailySpendReplay({
+  policy, // dailyCapXLM: 100
+  initialUsage: { spentXLM: 0, toolCalls: 0, lastUpdated: "2026-01-01T00:00:00.000Z" },
+  actions: [
+    { label: "First payment", action: paymentOne },  // 60 XLM
+    { label: "Second payment", action: paymentTwo }, // 60 XLM
+  ],
+});
+
+report.steps[0]!.after.remainingXLM; // "40.0000000"
+report.steps[1]!.decision;           // "REQUIRE_APPROVAL"
+report.firstRestrictive?.index;      // 1
+```
+
+Reusable fixtures (daily-cap cascade, blocked action between approvals, exact cap boundary) live in `src/lib/decision/replay-fixtures.ts`.
+
+### Minimizing a failing scenario/policy fixture
+
+`src/lib/scenarios/minimize.ts` reduces a scenario and policy to the smallest policy that still reproduces a target decision and, optionally, a target policy trigger. It removes one policy rule-list entry at a time, validates every candidate against the shared policy schema, and accepts a removal only when the shared simulator still reproduces the target. Reductions are deterministic and bounded by an evaluation budget (default 200, maximum 1000). The report lists every removed entry with its original index and states whether the budget was exhausted.
+
+Run the developer command against the seeded daily-cap scenario:
+
+```bash
+npm run scenario:minimize -- --scenario daily-cap-breach \
+  --decision REQUIRE_APPROVAL --trigger DAILY_CAP_EXCEEDED
+```
+
+Expected output (budget and evaluation counts are deterministic):
+
+```text
+Fortexa scenario policy minimizer
+
+Scenario: daily-cap-breach (Daily cap breach)
+Target: REQUIRE_APPROVAL via DAILY_CAP_EXCEEDED
+Reproduced: yes
+Original decision: REQUIRE_APPROVAL
+Minimized decision: REQUIRE_APPROVAL
+Minimized triggers: PER_TX_CAP_EXCEEDED, DAILY_CAP_EXCEEDED
+Evaluations: 9 of 200 (budget exhausted: no)
+Removed policy entries (8, by original index):
+  allowedDomains[0] = "api.safe-research.ai"
+  allowedDomains[1] = "tools.verified-data.dev"
+  blockedDomains[0] = "wallet-drainer.evil"
+  blockedDomains[1] = "prompt-pwn.io"
+  allowedTools[0] = "research-pro"
+  allowedTools[1] = "market-feed"
+  blockedTools[0] = "shadow-shell"
+  memoRequiredDestinations[0] = "GMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"
+Retained mandatory fields: policy (allowedDomains, blockedDomains, allowedTools, blockedTools, perTxCapXLM, dailyCapXLM, maxToolCallsPerDay, riskThreshold); scenario (id, name, kind, target, domain, amountXLM)
+Rejected candidates: 17
+Minimized policy:
+{
+  "allowedDomains": [
+    "workers.fortexa-demo.stellar"
+  ],
+  "blockedDomains": [
+    "untrusted-mirror.xyz"
+  ],
+  "allowedTools": [
+    "settlement-worker"
+  ],
+  "blockedTools": [
+    "autonomous-payout-bypass"
+  ],
+  "perTxCapXLM": 120,
+  "dailyCapXLM": 300,
+  "maxToolCallsPerDay": 8,
+  "riskThreshold": 78,
+  "memoRequiredDestinations": []
+}
+```
+
+Use `--json` for the full report, `--budget <n>` to lower the evaluation cap, and `--trigger NONE` to preserve only the decision. A scenario whose original policy does not reproduce the target is reported as `Reproduced: no` and the command exits with status 1; it never claims a reduction it did not verify.
 
 ### Env example duplicate check
 
@@ -466,6 +550,7 @@ JSON `POST` routes that accept request bodies enforce a shared size limit before
 
 ### Decision / Planning
 - `POST /api/decision` (`operator`)
+- `POST /api/decision/estimate` (`operator`, `signer`, `viewer`): read-only estimate of how an amount uses the per-transaction and daily limits, in exact stroops. Consumes no usage, writes no audit entry, never decides; the console shows it before a decision is recorded (`src/lib/decision/allowance-estimate.ts`).
 - `POST /api/agent/plan` (`operator`, Groq-backed)
 
 ### Audit / Observability
@@ -573,6 +658,7 @@ or `signedXdr` strings.
 - Metrics endpoint: `GET /api/metrics` + Prometheus format
 - `/ops` dashboard shows:
   - allow / deny / rate-limit / submit-failure counters, read from the same in-process metrics snapshot that `GET /api/metrics` exports (zeroes when nothing has been recorded yet)
+  - per-second decision and submission rates for the last 15 polls, with counter resets and missed polls marked instead of averaged away
   - service health
   - total requests
   - error rate

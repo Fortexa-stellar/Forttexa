@@ -97,6 +97,18 @@ export async function evaluateScenarioCatalog(): Promise<
   return evaluations;
 }
 
+/**
+ * Evaluate the catalog without letting one failure hide the others. Scenarios
+ * whose evaluation throws are left out of the result, so callers can tell
+ * "failed" (no entry) from "evaluated with no triggers" (an entry).
+ */
+export async function evaluateAvailableScenarios(
+  evaluate: (id: string) => Promise<ScenarioEvaluation> = evaluateScenario,
+): Promise<ScenarioEvaluation[]> {
+  const settled = await Promise.allSettled(demoScenarios.map(async (scenario) => evaluate(scenario.id)));
+  return settled.flatMap((outcome) => (outcome.status === "fulfilled" ? [outcome.value] : []));
+}
+
 /** Human-readable drift report for one evaluation, including engine rule ids. */
 export function formatScenarioDrift(evaluation: ScenarioEvaluation): string {
   const policies =
