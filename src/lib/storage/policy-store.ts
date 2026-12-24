@@ -473,6 +473,15 @@ export async function getPolicyHistory(limit = 20) {
   }));
 }
 
+export async function getPolicyVersionByNumber(version: number) {
+  const history = await getPolicyHistory(1000);
+  const entry = history.find((item) => item.version === version);
+  if (!entry) {
+    throw new Error(`Policy version v${version} not found in history.`);
+  }
+  return entry;
+}
+
 export async function rollbackPolicyVersion(version: number, updatedBy?: string) {
   const history = await getPolicyHistory(100);
   const target = history.find((entry) => entry.version === version);
