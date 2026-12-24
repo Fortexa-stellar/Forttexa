@@ -34,11 +34,18 @@ Session tokens are signed HMAC-SHA256 cookies (`fortexa_session`) carrying a gen
 | GET | `/api/health` | Public | 200 | 200 | No | Returns service health, env flags, and the `ready`/`failingChecks` readiness verdict the dashboard gates actions on; no auth required |
 | GET | `/api/metrics` | operator only | 401 | 403 | No | Returns Prometheus or JSON metrics snapshot |
 
+### Ops Routes
+
+| Method | Route | Access Level | Unauthenticated | Viewer | State-Changing | Notes |
+|--------|-------|-------------|-----------------|--------|----------------|-------|
+| GET | `/api/ops/submit-leases` | operator only | 401 | 403 | No | Read-only aggregate of unresolved submission leases: `active`, `expired`, and `unknownExpiry` counts plus `collectedAt`. Covers both storage paths (Postgres and the JSON file store); never returns keys, payloads, or individual lease records. |
+
 ### Audit Routes
 
 | Method | Route | Access Level | Unauthenticated | Viewer | State-Changing | Notes |
 |--------|-------|-------------|-----------------|--------|----------------|-------|
 | GET | `/api/audit` | operator, viewer | 401 | 200 | No | Lists audit entries for the authenticated user; `limit` defaults to 50 and must be 1–100, while numeric `offset` or `cursor` defaults to 0 and must be 0–10,000. `cursor` is an offset alias; do not send both. Invalid values return 400 with `invalid_pagination_parameters`; successful responses include `pagination.nextCursor`. |
+| GET | `/api/audit/{id}` | operator, viewer | 401 | 200 (own records only) | No | Single-record lookup for deep links. The server scopes the query to the session user; a record owned by another account returns the same 404 body as a missing id, so the route cannot be used to probe other accounts. Credential-shaped fields are redacted before the response leaves the route. |
 | GET | `/api/audit/count` | operator only | 401 | 403 | No | Returns only the cross-user count of audit rows with a non-empty Stellar transaction hash and the collection timestamp |
 | GET | `/api/audit/export` | operator, viewer | 401 | 200 (scope=mine only) | No | Exports audit entries; viewers restricted to `scope=mine`; operators may use `scope=all` |
 
@@ -63,6 +70,7 @@ Session tokens are signed HMAC-SHA256 cookies (`fortexa_session`) carrying a gen
 | Method | Route | Access Level | Unauthenticated | Viewer | State-Changing | Notes |
 |--------|-------|-------------|-----------------|--------|----------------|-------|
 | GET | `/api/stellar/balance` | operator, viewer | 401 | 200 | No | Returns XLM balance for the authenticated user's linked wallet |
+| GET | `/api/stellar/transaction-status` | operator, viewer | 401 | 200 | No | Read-only reconciliation of a submitted payment against Horizon. Requires `auditEntryId`; the transaction hash is resolved from that entry only when it belongs to the caller (foreign or unknown ids return 404), and entries without a transaction reference return 409 `NO_TRANSACTION_REFERENCE`. Never submits a transaction. |
 | POST | `/api/stellar/setup` | operator, viewer | 401 | 200 | Yes | Links a Stellar wallet to the current user session |
 | POST | `/api/stellar/build-payment` | signer only | 401 | 403 | No (builds unsigned XDR) | Constructs an unsigned Stellar payment transaction; requires a prior authorized audit entry |
 | POST | `/api/stellar/submit-signed` | signer only | 401 | 403 | Yes | Requires the audit entry ID and a signed native payment matching its unexpired APPROVE/WARN quote |
