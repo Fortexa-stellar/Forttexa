@@ -16,6 +16,22 @@ Fortexa exposes lightweight, Prometheus-compatible metrics for every API route. 
 
 The `/ops` page in the app renders the same snapshot for human operators.
 
+### Recent route errors
+
+The JSON snapshot also includes `recent`, a 60-second window divided into one-second buckets. Series are normalized by route, method and HTTP response class (`2xx`, `3xx`, `4xx`, `5xx`, or `other`) and are capped at 200 series.
+
+Reproducible example (injectable clock):
+
+```ts
+recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 200, durationMs: 10, now: () => 1_000 });
+recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 500, durationMs: 20, now: () => 1_100 });
+getMetricsSnapshot(() => 1_100).recent;
+// [{ route: "/api/decision", method: "POST", responseClass: "2xx", count: 1, errors: 0, errorRate: 0, windowMs: 60000 },
+//  { route: "/api/decision", method: "POST", responseClass: "5xx", count: 1, errors: 1, errorRate: 1, windowMs: 60000 }]
+```
+
+Expired series are removed. When the window is empty, the dashboard shows a no-traffic message.
+
 ### Auth
 
 Both `/api/metrics` variants require an **operator** session. Fortexa uses an HMAC-signed cookie named `fortexa_session`, set when a wallet signs in via `POST /api/auth/login`.

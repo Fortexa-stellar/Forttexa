@@ -160,6 +160,10 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
   const [txLoading, setTxLoading] = useState(true);
   const [integrityLoading, setIntegrityLoading] = useState(true);
   const [metricIntervals, setMetricIntervals] = useState<MetricIntervalState>(INITIAL_METRIC_INTERVALS);
+  const [recentSort, setRecentSort] = useState<{ key: "route" | "count" | "errorRate"; ascending: boolean }>({
+    key: "errorRate",
+    ascending: false,
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -328,6 +332,24 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
   // Allow/deny, rate-limit and submit-failure totals are read straight off the
   // metrics snapshot. They are never recomputed from the audit table.
   const counters = useMemo(() => readCounters(metrics), [metrics]);
+  const sortedRecent = useMemo(() => {
+    const rows = [...((metrics as MetricsResponse | null)?.recent ?? [])];
+    return rows.sort((left, right) => {
+      const comparison =
+        recentSort.key === "route"
+          ? `${left.method} ${left.route}`.localeCompare(`${right.method} ${right.route}`)
+          : left[recentSort.key] - right[recentSort.key];
+      return recentSort.ascending ? comparison : -comparison;
+    });
+  }, [metrics, recentSort]);
+
+  function toggleRecentSort(key: "route" | "count" | "errorRate") {
+    setRecentSort((current) =>
+      current.key === key
+        ? { key, ascending: !current.ascending }
+        : { key, ascending: key === "route" },
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -540,6 +562,45 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
       </section>
 
       <section className="grid gap-4 lg:grid-cols-5">
+        <Card className="lg:col-span-5">
+          <CardHeader>
+            <CardTitle>Recent Route Errors</CardTitle>
+            <CardDescription>Normalized route and response class · rolling 60-second window</CardDescription>
+          </CardHeader>
+          <CardContent>
+            {sortedRecent.length === 0 ? (
+              <p className="text-sm text-[hsl(var(--muted-foreground))]">No traffic in the recent 60-second window.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm" data-testid="recent-error-table">
+                  <thead className="text-xs uppercase text-[hsl(var(--muted-foreground))]">
+                    <tr>
+                      <th className="p-2"><button type="button" onClick={() => toggleRecentSort("route")}>Route</button></th>
+                      <th className="p-2">Class</th>
+                      <th className="p-2"><button type="button" onClick={() => toggleRecentSort("count")}>Requests</button></th>
+                      <th className="p-2">Errors</th>
+                      <th className="p-2"><button type="button" onClick={() => toggleRecentSort("errorRate")}>Error rate</button></th>
+                      <th className="p-2">State</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sortedRecent.map((row) => (
+                      <tr key={`${row.method}:${row.route}:${row.responseClass}`} className="border-t border-[hsl(var(--border))]">
+                        <td className="p-2 font-mono">{row.method} {row.route}</td>
+                        <td className="p-2">{row.responseClass}</td>
+                        <td className="p-2">{row.count}</td>
+                        <td className="p-2">{row.errors}</td>
+                        <td className="p-2">{formatPct(row.errorRate)}</td>
+                        <td className="p-2">{row.count === 0 ? "Idle — no traffic" : "Traffic observed"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
         <Card className="lg:col-span-3">
           <CardHeader>
             <CardTitle>Traffic Trend</CardTitle>

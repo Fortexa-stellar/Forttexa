@@ -266,8 +266,19 @@ export function WalletStatusCard({
   const [detectedAccount, setDetectedAccount] = useState<string | null>(null);
   const [revoked, setRevoked] = useState(false);
   const [revoking, setRevoking] = useState(false);
-  const [data, setData] = useState<WalletData | null>(null);
-  const [lastObservation, setLastObservation] = useState<LastObservation | null>(null);
+  const [walletData, setData] = useState<WalletData | null>(null);
+  const [savedObservation, setLastObservation] = useState<LastObservation | null>(null);
+
+  function matchesSession(value: WalletData): boolean {
+    return !revoked && !session.loading && session.authenticated &&
+      Boolean(session.userId) && value.userId === session.userId &&
+      (!session.wallet || !value.publicKey || value.publicKey === session.wallet);
+  }
+
+  const data = walletData && matchesSession(walletData) ? walletData : null;
+  const lastObservation = savedObservation && matchesSession(savedObservation.data) &&
+    savedObservation.data.publicKey && savedObservation.data.publicKey === data?.publicKey
+    ? savedObservation : null;
   const [currentError, setCurrentError] = useState<CurrentError | null>(null);
   const [loading, setLoading] = useState(false);
   const [copyState, setCopyState] = useState<CopyState>("idle");
@@ -325,6 +336,7 @@ export function WalletStatusCard({
     return () => {
       isActive = false;
       controller.abort();
+      retryAbortRef.current?.abort();
       if (copyResetTimeout.current) {
         clearTimeout(copyResetTimeout.current);
       }
@@ -359,6 +371,8 @@ export function WalletStatusCard({
     try {
       const response = await fetch("/api/auth/wallet/revoke", { method: "DELETE" });
       if (response.ok) {
+        retryAbortRef.current?.abort();
+        setLoading(false);
         setRevoked(true);
         setData(null);
         setLastObservation(null);
@@ -444,7 +458,7 @@ export function WalletStatusCard({
         {currentError ? " (kept while the current error is unresolved)" : ""}
       </p>
       <p className="mt-1 text-sm font-medium">
-        {lastObservation.data.balance ?? "0"} XLM
+        {lastObservation.data.balance ?? "—"} XLM
       </p>
       <p className="mt-1 text-[hsl(var(--muted-foreground))]">
         Observed <time dateTime={lastObservation.observedAt}>{lastObservation.observedAt}</time>

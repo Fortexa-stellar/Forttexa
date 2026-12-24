@@ -202,3 +202,84 @@ export function stroopsToXlmString(stroops: bigint): string {
 
   return `${negative ? "-" : ""}${whole.toString()}.${fraction}`;
 }
+
+export type SpendableBalanceInput = {
+  balanceStroops?: string | bigint | null;
+  baseReserveStroops?: string | bigint | null;
+  subentries?: number | null;
+  sponsoring?: number | null;
+  sponsored?: number | null;
+  buyingLiabilitiesStroops?: string | bigint | null;
+  sellingLiabilitiesStroops?: string | bigint | null;
+  paymentStroops: string | bigint;
+  feeStroops: string | bigint;
+  fetchedAt?: string | null;
+  nowMs?: number;
+  staleAfterMs?: number;
+};
+
+export type SpendableBalanceEstimate =
+  | {
+      available: true;
+      balanceStroops: bigint;
+      reserveStroops: bigint;
+      buyingLiabilitiesStroops: bigint;
+      sellingLiabilitiesStroops: bigint;
+      paymentStroops: bigint;
+      feeStroops: bigint;
+      spendableStroops: bigint;
+      remainderStroops: bigint;
+      stale: boolean;
+    }
+  | { available: false; reason: "missing_input" | "invalid_input" | "stale"; stale: boolean };
+
+function exactStroops(value: string | bigint | null | undefined): bigint | null {
+  if (typeof value === "bigint") return value >= 0n ? value : null;
+  if (typeof value !== "string") return null;
+  if (/^\d+$/.test(value)) return BigInt(value);
+  const parsed = parseXlmToStroops(value);
+  return parsed.ok ? parsed.stroops : null;
+}
+
+/** Derives an exact spendable/native-payment estimate without network or signing. */
+export function estimateSpendableBalance(input: SpendableBalanceInput): SpendableBalanceEstimate {
+  const staleAfterMs = input.staleAfterMs ?? 60_000;
+  if (input.fetchedAt) {
+    const fetchedMs = Date.parse(input.fetchedAt);
+    const stale = !Number.isFinite(fetchedMs)
+      || (input.nowMs ?? Date.now()) - fetchedMs > staleAfterMs;
+    if (stale) return { available: false, reason: "stale", stale: true };
+  }
+
+  const balance = exactStroops(input.balanceStroops);
+  const reserveUnit = exactStroops(input.baseReserveStroops);
+  const buying = exactStroops(input.buyingLiabilitiesStroops);
+  const selling = exactStroops(input.sellingLiabilitiesStroops);
+  const payment = exactStroops(input.paymentStroops);
+  const fee = exactStroops(input.feeStroops);
+  const counts = [input.subentries, input.sponsoring, input.sponsored];
+  if (
+    balance === null || reserveUnit === null || buying === null || selling === null
+    || payment === null || fee === null
+    || counts.some((count) => count === null || count === undefined || !Number.isSafeInteger(count) || count! < 0)
+  ) {
+    return { available: false, reason: "missing_input", stale: false };
+  }
+
+  const reserveEntries = 2 + input.subentries! + input.sponsoring! - input.sponsored!;
+  if (reserveEntries < 0) return { available: false, reason: "invalid_input", stale: false };
+  const reserve = reserveUnit * BigInt(reserveEntries);
+  const spendable = balance - reserve - selling;
+  return {
+    available: true,
+    balanceStroops: balance,
+    reserveStroops: reserve,
+    buyingLiabilitiesStroops: buying,
+    sellingLiabilitiesStroops: selling,
+    paymentStroops: payment,
+    feeStroops: fee,
+    spendableStroops: spendable,
+    remainderStroops: spendable - payment - fee,
+    stale: false,
+  };
+}
