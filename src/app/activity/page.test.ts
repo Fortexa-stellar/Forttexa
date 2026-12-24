@@ -73,7 +73,7 @@ describe("/activity page", () => {
 
     const markup = await render();
 
-    expect(listAuditEntries).toHaveBeenCalledWith("user-1");
+    expect(listAuditEntries).toHaveBeenCalledWith("user-1", undefined, { limit: 51, offset: 0 });
     expect(markup).toContain("No audit entries yet");
   });
 
@@ -89,6 +89,22 @@ describe("/activity page", () => {
       expect(markup).toContain(`Explanation ${n}`);
     }
     expect(markup).not.toContain("No audit entries yet");
+  });
+
+  it("starts the activity page with one bounded page and exposes load more", async () => {
+    cookieValue.token = "token";
+    verifySessionToken.mockReturnValue({ userId: "user-1", sid: "sid-1" });
+    listAuditEntries.mockResolvedValue(
+      Array.from({ length: 51 }, (_, index) => makeEntry(index + 1)),
+    );
+
+    const markup = await render();
+
+    expect(listAuditEntries).toHaveBeenCalledWith("user-1", undefined, { limit: 51, offset: 0 });
+    expect(markup).toContain("Payout 1");
+    expect(markup).toContain("Payout 50");
+    expect(markup).not.toContain("Payout 51");
+    expect(markup).toContain("Load more");
   });
 
   it("treats an invalid session token as signed out", async () => {
