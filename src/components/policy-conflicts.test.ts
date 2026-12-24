@@ -252,7 +252,13 @@ describe("policy conflicts in the editor", () => {
 
     press(byTestId("validate-draft-button"));
     await settle();
-    expect(JSON.parse(requests("POST")[0][1]!.body as string)).toEqual({ policy: POLICY });
+    expect(JSON.parse(requests("POST")[0][1]!.body as string)).toEqual({
+      policy: {
+        ...POLICY,
+        perTxCapStroops: "1000000000",
+        dailyCapStroops: "2000000000",
+      },
+    });
   });
 
   it("discards an in-flight validation response after a conflicting row is removed", async () => {

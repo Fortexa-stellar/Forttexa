@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import { parseStoredPolicy } from "@/lib/policy/migrations";
 import type { PolicyConfig } from "@/lib/types/domain";
+import { SUPPORTED_POLICY_EXPORT_FIELDS, findSensitivePaths } from "@/lib/settings/save-safety";
 
 const ruleLists = ["allowedDomains", "blockedDomains", "allowedTools", "blockedTools"] as const;
 
@@ -29,6 +30,16 @@ export function parsePolicyImport(raw: unknown):
   const envelope = exportEnvelopeSchema.safeParse(raw);
   if (!envelope.success) {
     return { ok: false, error: "Invalid policy export format or version." };
+  }
+
+  const unknownKeys = Object.keys(envelope.data.policy).filter(
+    (key) => !(SUPPORTED_POLICY_EXPORT_FIELDS as readonly string[]).includes(key),
+  );
+  if (unknownKeys.length > 0) {
+    return { ok: false, error: `Unknown policy export key(s): ${unknownKeys.sort().join(", ")}` };
+  }
+  if (findSensitivePaths(envelope.data.policy).sensitive) {
+    return { ok: false, error: "Policy export contains a sensitive field." };
   }
 
   const parsed = parseStoredPolicy(envelope.data.policy);

@@ -1,22 +1,58 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { DecisionBadge } from "@/components/decision-badge";
 import { ScenarioCoverage } from "@/components/scenario-coverage";
 import { buildTriggerCoverage, coverageFilterIds } from "@/lib/scenarios/coverage";
-import type { ScenarioEvaluation } from "@/lib/scenarios/evaluate";
+import {
+  buildScenarioCoverageMatrix,
+  type ScenarioCoverageMatrix,
+  type ScenarioEvaluation,
+} from "@/lib/scenarios/evaluate";
 import { demoScenarios } from "@/lib/scenarios/seed";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import type { PolicyConfig } from "@/lib/types/domain";
 
 export function ScenariosCatalog({
-  evaluations,
+  evaluations = [],
 }: {
-  evaluations: ScenarioEvaluation[];
+  evaluations?: ScenarioEvaluation[];
 }) {
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedDecision, setSelectedDecision] = useState<string>("ALL");
   const [selectedCoverage, setSelectedCoverage] = useState<string | null>(null);
+  const [matrix, setMatrix] = useState<ScenarioCoverageMatrix | null>(null);
+  const [matrixStatus, setMatrixStatus] = useState("Loading coverage...");
+
+  const latestRequest = useRef(0);
+
+  async function refreshCoverage() {
+    const request = ++latestRequest.current;
+    try {
+      const response = await fetch("/api/policy", { cache: "no-store" });
+      const payload = await response.json() as { policy?: PolicyConfig; version?: number };
+      if (!response.ok || !payload.policy || typeof payload.version !== "number") {
+        throw new Error("Active policy snapshot unavailable.");
+      }
+      const next = await buildScenarioCoverageMatrix({
+        policy: payload.policy,
+        policyVersion: payload.version,
+        scenarios: demoScenarios,
+      });
+      if (request !== latestRequest.current) return;
+      setMatrix(next);
+      setMatrixStatus(`Coverage for policy v${next.policyVersion}`);
+    } catch (error) {
+      if (request !== latestRequest.current) return;
+      setMatrixStatus(error instanceof Error ? error.message : "Coverage refresh failed.");
+    }
+  }
+
+  useEffect(() => {
+    void refreshCoverage();
+    return () => { latestRequest.current += 1; };
+  }, []);
 
   /**
    * The decision the engine currently produces - not the hard-coded seed label.
@@ -90,6 +126,66 @@ export function ScenariosCatalog({
         </p>
       </div>
 
+      <section className="surface-elevated p-4" aria-labelledby="coverage-title">
+        <div className="mb-3 flex items-center justify-between gap-3">
+          <div>
+            <h2 id="coverage-title" className="font-medium">Decision coverage matrix</h2>
+            <p className="text-xs text-[hsl(var(--muted-foreground))]" role="status">{matrixStatus}</p>
+          </div>
+          <Button type="button" variant="outline" size="sm" onClick={() => { setMatrixStatus("Refreshing coverage..."); void refreshCoverage(); }}>
+            Refresh
+          </Button>
+        </div>
+        {matrix ? (
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-sm" aria-label="Scenario action and outcome coverage">
+              <thead>
+                <tr>
+                  <th scope="col" className="border p-2 text-left">Action</th>
+                  {matrix.outcomes.map((outcome) => (
+                    <th scope="col" key={outcome} className="border p-2 text-left">{outcome}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {matrix.actions.map((action) => (
+                  <tr key={action}>
+                    <th scope="row" className="border p-2 text-left">{action}</th>
+                    {matrix.outcomes.map((outcome) => {
+                      const cell = matrix.cells.find((entry) => entry.action === action && entry.outcome === outcome);
+                      return (
+                        <td key={outcome} className="border p-2 align-top">
+                          {cell?.evaluationFailures.length ? (
+                            <span className="text-red-400" title={cell.evaluationFailures.map((failure) => failure.message).join("; ")}>
+                              Evaluation failed
+                            </span>
+                          ) : cell?.cases.length ? (
+                            <ul className="space-y-1">
+                              {cell.cases.map((evaluation) => (
+                                <li key={evaluation.scenario.id}>
+                                  <a
+                                    className="underline underline-offset-2"
+                                    href={`#scenario-${evaluation.scenario.id}`}
+                                  >
+                                    {evaluation.scenario.id}
+                                  </a>
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <span className="text-[hsl(var(--muted-foreground))]">Untested</span>
+                          )}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : null}
+      </section>
+
       {filteredScenarios.length === 0 ? (
         <div
           className="surface-elevated flex flex-col items-center justify-center p-12 text-center border border-dashed border-[hsl(var(--border))] rounded-2xl"
@@ -126,6 +222,7 @@ export function ScenariosCatalog({
           {filteredScenarios.map((scenario) => (
             <div
               key={scenario.id}
+              id={`scenario-${scenario.id}`}
               data-scenario-id={scenario.id}
               className="surface-elevated p-5 transition hover:border-[hsl(var(--accent)/0.15)]"
             >

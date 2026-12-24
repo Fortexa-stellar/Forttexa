@@ -106,7 +106,11 @@ function setupFetch(options: {
   policyPost?: MockResponse;
   compare?: MockResponse;
   history?: unknown[];
+  policyPosts?: MockResponse[];
+  policyGets?: MockResponse[];
 }) {
+  let policyPostIndex = 0;
+  let policyGetIndex = 0;
   fetchMock.mockImplementation(async (url: string, init?: FetchInit) => {
     const method = init?.method ?? "GET";
 
@@ -120,7 +124,10 @@ function setupFetch(options: {
     }
 
     if (url === "/api/policy" && method === "POST") {
-      const response = options.policyPost ?? { ok: false, status: 400, body: {} };
+      const response =
+        options.policyPosts?.[policyPostIndex++] ??
+        options.policyPost ??
+        { ok: false, status: 400, body: {} };
       return {
         ok: response.ok,
         status: response.status,
@@ -138,6 +145,14 @@ function setupFetch(options: {
     }
 
     if (url === "/api/policy") {
+      const response = options.policyGets?.[policyGetIndex++];
+      if (response) {
+        return {
+          ok: response.ok,
+          status: response.status,
+          json: async () => response.body,
+        };
+      }
       return {
         ok: true,
         status: 200,
@@ -253,6 +268,7 @@ const OPEN_SECTIONS_INDEX = 26;
 const getStatus = () => states[STATUS_INDEX] as string;
 const getGate = () => states[VALIDATION_GATE_INDEX] as PolicyValidationGate;
 const getOpenSections = () => states[OPEN_SECTIONS_INDEX] as Record<string, boolean>;
+const getPolicy = () => states[0] as PolicyConfig | null;
 
 describe("PolicyEditor activation gate", () => {
   beforeEach(() => {
@@ -412,6 +428,86 @@ describe("PolicyEditor activation gate", () => {
     expect(treeText(statusRegion)).toContain(
       "Reloaded latest policy from server. Local edits discarded — please re-enter your changes.",
     );
+  });
+
+  it("reconciles independent and conflicting edits, then rebases a second conflict", async () => {
+    const serverV2: PolicyConfig = {
+      ...POLICY,
+      perTxCapXLM: 200,
+      dailyCapXLM: 450,
+    };
+    const serverV3: PolicyConfig = {
+      ...serverV2,
+      perTxCapXLM: 210,
+      riskThreshold: 70,
+    };
+    setupFetch({
+      validate: { ok: true, status: 200, body: { valid: true, data: POLICY } },
+      policyGets: [
+        { ok: true, status: 200, body: { policy: POLICY, updatedAt: "v1", version: 1 } },
+        { ok: true, status: 200, body: { policy: serverV2, updatedAt: "v2", version: 2 } },
+        { ok: true, status: 200, body: { policy: serverV3, updatedAt: "v3", version: 3 } },
+      ],
+      policyPosts: [
+        {
+          ok: false,
+          status: 409,
+          body: { error: "conflict", expectedVersion: 1, currentVersion: 2 },
+        },
+        {
+          ok: false,
+          status: 409,
+          body: { error: "conflict again", expectedVersion: 2, currentVersion: 3 },
+        },
+      ],
+    });
+
+    renderEditor();
+    mockEffectCb!();
+    await flush();
+
+    const capInput = findByTestId(renderEditor(), "per-tx-cap-input");
+    const onChange = capInput?.props?.onChange as (event: { target: { value: string } }) => void;
+    onChange({ target: { value: "175" } });
+    click(findByTestId(renderEditor(), "validate-draft-button"));
+    await flush();
+    click(findByTestId(renderEditor(), "activate-policy-button"));
+    await flush();
+
+    click(findByTestId(renderEditor(), "reconcile-policy-conflict-button"));
+    await flush();
+    expect(findByTestId(renderEditor(), "policy-merge-preview")).toBeDefined();
+    expect(treeText(renderEditor())).toContain("Daily spending cap");
+
+    const localRadio = findByTestId(renderEditor(), "merge-local-perTxCapXLM");
+    expect(localRadio).toBeDefined();
+    (localRadio?.props?.onChange as () => void)();
+    click(findByTestId(renderEditor(), "apply-policy-merge-button"));
+
+    expect(getPolicy()?.perTxCapXLM).toBe(175);
+    expect(getPolicy()?.dailyCapXLM).toBe(450);
+    expect(getPolicy()?.perTxCapStroops).toBe("1750000000");
+    expect(getStatus()).toContain("unsaved draft based on v2");
+    expect(getGate().status).toBe("idle");
+    expect(policyPostCalls()).toHaveLength(1);
+
+    click(findByTestId(renderEditor(), "validate-draft-button"));
+    await flush();
+    click(findByTestId(renderEditor(), "activate-policy-button"));
+    await flush();
+    expect(policyPostCalls()[1]?.init.body).toContain('"expectedVersion":2');
+
+    click(findByTestId(renderEditor(), "reconcile-policy-conflict-button"));
+    await flush();
+    expect(treeText(renderEditor())).toContain("Three-way merge preview against v3");
+    (findByTestId(renderEditor(), "merge-local-perTxCapXLM")?.props?.onChange as () => void)();
+    click(findByTestId(renderEditor(), "apply-policy-merge-button"));
+
+    expect(getPolicy()?.perTxCapXLM).toBe(175);
+    expect(getPolicy()?.dailyCapXLM).toBe(450);
+    expect(getPolicy()?.riskThreshold).toBe(70);
+    expect(getStatus()).toContain("unsaved draft based on v3");
+    expect(policyPostCalls()).toHaveLength(2);
   });
 });
 

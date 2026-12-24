@@ -9,10 +9,12 @@ vi.hoisted(() => {
 });
 
 const { runWithDatabaseMock } = vi.hoisted(() => ({
-  runWithDatabaseMock: vi.fn(async (_name: string, _action: (pool: never) => Promise<unknown>): Promise<{
-    available: boolean;
-    value?: unknown;
-  }> => ({ available: false })),
+  runWithDatabaseMock: vi.fn<
+    (
+      name: string,
+      action: (pool: never) => Promise<unknown>,
+    ) => Promise<{ available: false } | { available: true; value: unknown }>
+  >(async () => ({ available: false })),
 }));
 
 vi.mock("@/lib/storage/db", () => ({
@@ -21,7 +23,7 @@ vi.mock("@/lib/storage/db", () => ({
 }));
 
 import { computeEntryHash, GENESIS_HASH, verifyHashChain } from "@/lib/audit/hash-chain";
-import { appendAuditEntry, listAuditEntries, listAuditEntriesInWindow } from "@/lib/storage/audit-store";
+import { appendAuditEntry, countAuditEntriesWithStellarTxHash, listAuditEntries, listAuditEntriesInWindow } from "@/lib/storage/audit-store";
 import { parseAuditWindow, summarizeDecisions } from "@/lib/audit/decision-summary";
 import type { AuditEntry } from "@/lib/types/domain";
 
@@ -66,10 +68,17 @@ describe("audit-store append serialization", () => {
     );
 
     const entries = await listAuditEntries(USER_ID);
-    const verification = verifyHashChain(entries);
+    const verification = verifyHashChain(
+      [...entries]
+        .sort((left, right) => left.timestamp.localeCompare(right.timestamp))
+        .map((entry) => ({
+        hash: entry.entryHash ?? "",
+        previousHash: entry.previousHash ?? GENESIS_HASH,
+        })),
+    );
 
     expect(entries).toHaveLength(12);
-    expect(verification).toMatchObject({ valid: true, checkedCount: 12 });
+    expect(verification).toBe(true);
     const ascending = [...entries].sort((left, right) => left.timestamp.localeCompare(right.timestamp));
     expect(ascending[0]?.previousHash).toBe(GENESIS_HASH);
     for (let index = 1; index < ascending.length; index++) {
@@ -118,6 +127,44 @@ describe("audit-store append serialization", () => {
     expect(summarizeDecisions(dbRows, window)).toEqual(summarizeDecisions(fileRows, window));
   });
 
+  it("counts submitted rows in the file store, including repeated transaction hashes", async () => {
+    await fs.mkdir(process.env.FORTEXA_STORE_DIR!, { recursive: true });
+    await fs.writeFile(
+      storePath,
+      JSON.stringify({
+        auditByUser: {
+          operator: [
+            { ...makeEntry("submitted-1"), stellarTxHash: "unique-hash" },
+            { ...makeEntry("pending"), stellarTxHash: "" },
+            { ...makeEntry("submitted-2"), stellarTxHash: "same-hash" },
+          ],
+          viewer: [{ ...makeEntry("submitted-3"), stellarTxHash: "same-hash" }],
+        },
+        usageByUser: {},
+      }),
+      "utf8",
+    );
+
+    expect(await countAuditEntriesWithStellarTxHash()).toBe(3);
+  });
+
+  it("uses a database aggregate instead of selecting audit payloads", async () => {
+    const query = vi.fn(async (sql: string) => ({
+      rows: [{ count: sql.includes("COUNT(*)") ? "3" : "0" }],
+    }));
+    const pool = { query };
+    runWithDatabaseMock.mockImplementationOnce(async (_name, action) => ({
+      available: true as const,
+      value: await action(pool as never),
+    }));
+
+    expect(await countAuditEntriesWithStellarTxHash()).toBe(3);
+    expect(query).toHaveBeenCalledOnce();
+    expect(query.mock.calls[0]?.[0]).toContain("COUNT(*)");
+    expect(query.mock.calls[0]?.[0]).toContain("payload ->> 'stellarTxHash'");
+    expect(query.mock.calls[0]?.[0]).not.toContain("SELECT payload");
+  });
+
   it("bounds database reads with SQL limit and offset", async () => {
     const query = vi.fn(async () => ({ rows: [] }));
     const pool = { query };
@@ -143,7 +190,14 @@ describe("audit-store append serialization", () => {
     renameSpy.mockRestore();
     const entries = await listAuditEntries(USER_ID);
     expect(entries).toHaveLength(1);
-    expect(verifyHashChain(entries)).toMatchObject({ valid: true, checkedCount: 1 });
+    expect(
+      verifyHashChain(
+        entries.map((entry) => ({
+          hash: entry.entryHash ?? "",
+          previousHash: entry.previousHash ?? GENESIS_HASH,
+        })),
+      ),
+    ).toBe(true);
   });
 
   it("rolls back a failed database insert and does not fall back to a file append", async () => {
