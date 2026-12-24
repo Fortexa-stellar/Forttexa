@@ -266,6 +266,70 @@ export async function listAuditEntriesInWindow(userId: string, window: AuditWind
     .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
 }
 
+export const RELATED_TRIGGER_CODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+/**
+ * Related decisions by policy trigger (#87): other audit entries for the same
+ * user whose `triggeredPolicies` contains the exact trigger code.
+ *
+ * Exact element match only — `LIMIT` must not match `LIMIT_EXCEEDED`, and a
+ * code that appears only in `riskFindings` never matches. The database and
+ * file implementations apply the same filtering and ordering (timestamp
+ * descending, id descending as the tiebreak) and the same bounded
+ * pagination, so a page means the same thing on either store.
+ */
+export function entryMatchesTrigger(entry: AuditEntry, triggerCode: string): boolean {
+  return (
+    Array.isArray(entry.triggeredPolicies) &&
+    entry.triggeredPolicies.some((code) => code === triggerCode)
+  );
+}
+
+function compareRelatedEntries(a: AuditEntry, b: AuditEntry): number {
+  if (a.timestamp !== b.timestamp) return a.timestamp < b.timestamp ? 1 : -1;
+  if (a.id !== b.id) return a.id < b.id ? 1 : -1;
+  return 0;
+}
+
+export async function listRelatedAuditEntries(
+  userId: string,
+  triggerCode: string,
+  pagination: AuditPagination,
+  options: { excludeEntryId?: string } = {},
+): Promise<AuditEntry[]> {
+  const excludeEntryId = options.excludeEntryId ?? null;
+  const db = await runWithDatabase("listRelatedAuditEntries", async (pool) => {
+    const result = await pool.query<{ payload: AuditEntry }>(
+      `
+        SELECT payload
+        FROM fortexa_audit_entries
+        WHERE user_id = $1
+          AND payload -> 'triggeredPolicies' @> jsonb_build_array($2::text)
+          AND ($3::text IS NULL OR id <> $3)
+        ORDER BY timestamp DESC, id DESC
+        LIMIT $4 OFFSET $5
+      `,
+      [userId, triggerCode, excludeEntryId, pagination.limit, pagination.offset],
+    );
+    return result.rows.map((row) => row.payload);
+  });
+
+  if (db.available) {
+    return db.value;
+  }
+
+  const store = await readStore();
+  const entries = store.auditByUser[userId] ?? [];
+  return entries
+    .filter(
+      (entry) =>
+        entryMatchesTrigger(entry, triggerCode) &&
+        (excludeEntryId === null || entry.id !== excludeEntryId),
+    )
+    .sort(compareRelatedEntries)
+    .slice(pagination.offset, pagination.offset + pagination.limit);
+}
+
 export async function listAllAuditEntriesByUser(filter?: AuditFilter) {
   const db = await runWithDatabase(
     "listAllAuditEntriesByUser",

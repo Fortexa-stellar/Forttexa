@@ -1,10 +1,16 @@
 'use client';
 
-import { Clock4, ScrollText } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Clock4, Loader2, RefreshCw, ScrollText } from "lucide-react";
 import Link from "next/link";
 
 import { DecisionBadge } from "@/components/decision-badge";
+import { RelatedDecisionsPanel } from "@/components/related-decisions-panel";
 import { Card, CardContent } from "@/components/ui/card";
+import {
+  RelatedDecisionsController,
+  type RelatedDecisionsState,
+} from "@/lib/audit/related-decisions-client";
 import {
   readTransactionStatusResponse,
   reconciliationStatusDetail,
@@ -38,6 +44,43 @@ export function ActivityTimeline({
   entries?: AuditEntry[];
   compact?: boolean;
 }) {
+  const [related, setRelated] = useState<RelatedDecisionsState>({ status: "idle" });
+  const [controller] = useState(() => new RelatedDecisionsController(setRelated));
+  // Timeline position captured when the panel opens, restored on close.
+  const restoreRef = useRef<{ scrollY: number; triggerButton: HTMLElement | null } | null>(
+    null,
+  );
+
+  const closeRelated = useCallback(() => {
+    controller.close();
+    const restore = restoreRef.current;
+    restoreRef.current = null;
+    if (restore) {
+      window.scrollTo({ top: restore.scrollY });
+      restore.triggerButton?.focus();
+    }
+  }, [controller]);
+
+  useEffect(() => {
+    if (related.status === "idle") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") closeRelated();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [related.status, closeRelated]);
+
+  useEffect(() => () => controller.close(), [controller]);
+
+  const openRelated = (
+    trigger: string,
+    entryId: string,
+    triggerButton: HTMLElement,
+  ) => {
+    restoreRef.current = { scrollY: window.scrollY, triggerButton };
+    void controller.open(trigger, entryId);
+  };
+
   // The reconciliation state is keyed by audit entry id so a lookup result can
   // only ever decorate the row it belongs to.
   const [reconciliations, setReconciliations] = useState<
@@ -157,6 +200,23 @@ export function ActivityTimeline({
                     View payment journey
                   </Link>
                 </p>
+                {entry.triggeredPolicies.length > 0 ? (
+                  <div className="flex flex-wrap gap-2">
+                    {[...new Set(entry.triggeredPolicies)].map((trigger) => (
+                      <button
+                        key={trigger}
+                        type="button"
+                        onClick={(event) =>
+                          openRelated(trigger, entry.id, event.currentTarget)
+                        }
+                        aria-label={`View related decisions for ${trigger}`}
+                        className="rounded-full border border-[hsl(var(--border))] px-2.5 py-1 font-mono text-xs transition hover:border-[hsl(var(--accent)/0.4)] hover:bg-[hsl(var(--muted)/0.35)]"
+                      >
+                        {trigger}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
               </div>
             ) : (
               <p className="mt-2 truncate text-xs text-[hsl(var(--muted-foreground))]">{entry.explanation}</p>
@@ -195,6 +255,9 @@ export function ActivityTimeline({
           </div>
         );
       })}
+      {related.status !== "idle" ? (
+        <RelatedDecisionsPanel state={related} onClose={closeRelated} />
+      ) : null}
     </div>
   );
 }
