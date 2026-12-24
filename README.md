@@ -9,6 +9,22 @@
 Fortexa is a **policy-controlled payment firewall for autonomous agent actions on Stellar**.
 It sits between agent intent and economic execution, applies governance/risk checks, and keeps an auditable decision trail.
 
+### Portable settings and scenario fixtures
+
+Preview a settings export in **Settings → Policies**. A reproducible portable example is:
+
+```bash
+npm run demo:scenarios -- --fixture=fixtures/scenarios-valid-mismatch.json
+```
+
+Expected output includes `fixture-match` with `Actual: APPROVE`, a mismatch for `fixture-wrong`, and exit status `1`. Malformed actions are rejected before engine evaluation:
+
+```bash
+npm run demo:scenarios -- --fixture=fixtures/scenarios-malformed-action.json
+# Output: INVALID: ... unknown enum / action.kind
+# Exit status: 1
+```
+
 This document reflects the **current implementation** in this repository.
 
 For security concerns, see [SECURITY.md](SECURITY.md). Do not report sensitive vulnerability details in public issues.
@@ -240,6 +256,7 @@ Additional behavior:
 
 - Decisions are appended to audit store at evaluation time.
 - `/activity` reads entries by authenticated session user id.
+- Each decision has a stable deep link (`/activity?entry=<id>`) backed by the user-scoped `GET /api/audit/{id}` lookup; see [docs/audit-deep-links.md](docs/audit-deep-links.md).
 - Export endpoint supports `mine` and `all` scopes in JSON/CSV.
 - The activity timeline can reconcile a submitted payment against Stellar Testnet on demand via `GET /api/stellar/transaction-status?auditEntryId=…`. The lookup is read-only, resolves the transaction hash from the caller's own audit entry (never from the request), and reports one of `confirmed`, `unsuccessful`, `not_found`, or `unavailable`. It never submits or re-submits a transaction.
 - `/activity` keeps the bounded UTC decision-summary window with selected-cell drill-down, and adds a server-side spending comparison across two equal adjacent UTC windows with exact per-asset totals, duplicate-reference handling, incomplete-record counts and an accessible table. See [docs/activity-spending-comparison.md](docs/activity-spending-comparison.md).
@@ -610,6 +627,12 @@ JSON `POST` routes that accept request bodies enforce a shared size limit before
 - `POST /api/policy/rollback` (`operator`)
 - `POST /api/policy/rollback/preview` (`operator`) — read-only rollback impact preview
 
+When a policy save returns a version conflict, the policy editor can compare the
+loaded baseline, local draft, and latest server policy. Non-overlapping field
+changes are combined; conflicting fields require an explicit local/server
+choice. Applying the preview rebases an unsaved draft on the latest version;
+the operator must still save it explicitly.
+
 ### Decision / Planning
 - `POST /api/decision` (`operator`)
 - `POST /api/decision/estimate` (`operator`, `signer`, `viewer`): read-only estimate of how an amount uses the per-transaction and daily limits, in exact stroops. Consumes no usage, writes no audit entry, never decides; the console shows it before a decision is recorded (`src/lib/decision/allowance-estimate.ts`).
@@ -617,6 +640,8 @@ JSON `POST` routes that accept request bodies enforce a shared size limit before
 
 ### Audit / Observability
 - `GET /api/audit`
+- `GET /api/audit/{id}` — single-record lookup for deep links; scoped to the session user and identical 404 for missing and cross-account ids (see [docs/audit-deep-links.md](docs/audit-deep-links.md))
+- `GET /api/audit/count` (`operator`) — returns only the number of audit rows with a non-empty Stellar transaction hash and the collection timestamp
 - `GET /api/audit/export?format=json|csv&scope=mine|all&from=<ISO8601>&to=<ISO8601>&decision=APPROVE|WARN|REQUIRE_APPROVAL|BLOCK&domain=<string>&actionId=<string>`
   - **Filters:** `from` / `to` (ISO 8601 date), `decision`, `domain`, `actionId` — all optional
   - **Scope:** `mine` (own entries) or `all` (operator only)
@@ -630,6 +655,7 @@ JSON `POST` routes that accept request bodies enforce a shared size limit before
     contract (what is redacted, what is preserved, and how to extend it).
 - `GET /api/health`
 - `GET /api/metrics` (`?format=prometheus`)
+- `GET /api/ops/submit-leases` (`operator`) — read-only aggregate of unresolved submission leases (`active`, `expired`, `unknownExpiry`, `collectedAt`); counts only, never keys or payloads
 
 ### Stellar
 - `GET /api/stellar/balance`
@@ -708,7 +734,7 @@ or `signedXdr` strings.
 - `/console` → Decisioning + payment execution console
 - `/policies` → Policy editor, history, rollback
 - `/scenarios` → Scenario gallery
-- `/activity` → Audit trail timeline
+- `/activity` → Audit trail timeline with deep links to individual decisions
 - `/ops` → Operations/telemetry dashboard
 - `404` → Branded not-found page (`src/app/not-found.tsx`) with safe navigation (`/` and `/console`) without path reflection
 
@@ -726,6 +752,7 @@ or `signedXdr` strings.
   - error rate
   - signed tx count
   - blocklist feed health (configured, domain count, last refresh, errors)
+  - unresolved submit lease counts (`active`, `expired`, `unknownExpiry`) from `GET /api/ops/submit-leases`, in a refreshable panel with loading and unavailable states
   - top routes + rolling trend
 
 Ops dashboard initial load is optimized so core telemetry renders first; slow TX-count fetch no longer blocks first paint.

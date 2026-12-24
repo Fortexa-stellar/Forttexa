@@ -16,6 +16,14 @@ import {
   type SimulationSource,
 } from "@/lib/decision/simulate";
 import {
+  mergePolicyThreeWay,
+  POLICY_MERGE_FIELDS,
+  withDerivedCapStroops,
+  type PolicyMergeChoice,
+  type PolicyMergeChoices,
+  type PolicyMergeField,
+} from "@/lib/policy/merge";
+import {
   applyValidateResponse,
   buildValidationDisplayErrors,
   canActivateDraft,
@@ -69,6 +77,7 @@ type PolicyResponse = {
   version?: number;
   error?: string;
   code?: string;
+  details?: { fieldErrors?: PolicyFieldErrors };
 };
 
 type PolicyConflictResponse = {
@@ -91,6 +100,15 @@ type ConflictRemoval = {
   occurrence: PolicyConflictOccurrence;
   before: string;
   after: string;
+};
+
+type PolicyMergePreviewState = {
+  basePolicy: PolicyConfig;
+  localPolicy: PolicyConfig;
+  latestPolicy: PolicyConfig;
+  latestVersion: number;
+  latestUpdatedAt: string | null;
+  choices: PolicyMergeChoices;
 };
 
 type PolicyHistoryEntry = {
@@ -161,6 +179,26 @@ function describeRuleEvent(event: RuleHistoryEvent): string {
   return `moved from the ${describeRulePlacement(event.from)} to the ${describeRulePlacement(event.to)}`;
 }
 
+function formatMergeValue(value: unknown) {
+  if (value === undefined) return "(not set)";
+  if (Array.isArray(value)) return value.length > 0 ? value.join(", ") : "(empty)";
+  if (typeof value === "object" && value !== null) return JSON.stringify(value);
+  return String(value);
+}
+
+const POLICY_MERGE_FIELD_LABELS: Record<PolicyMergeField, string> = {
+  allowedDomains: "Allowed domains",
+  blockedDomains: "Blocked domains",
+  allowedTools: "Allowed tools",
+  blockedTools: "Blocked tools",
+  perTxCapXLM: "Per-transaction cap",
+  dailyCapXLM: "Daily spending cap",
+  maxToolCallsPerDay: "Max tool calls per day",
+  riskThreshold: "Risk score threshold",
+  allowedHours: "Allowed hours",
+  memoRequiredDestinations: "Memo-required destinations",
+};
+
 export function PolicyEditor({
   networkMatches,
   networkFingerprint,
@@ -218,21 +256,22 @@ export function PolicyEditor({
   } | null>(null);
   const [draftStorageAvailable, setDraftStorageAvailable] = useState(true);
   const [draftScanKey, setDraftScanKey] = useState<string | null>(null);
+  const [mergePreview, setMergePreview] = useState<PolicyMergePreviewState | null>(null);
 
   const sensitivePayload = hasSensitiveField(policy);
   const networkMismatch = !networkMatches || serverNetworkMatches === false;
-  const writeDisabled = loading || sessionLoading || !isOperator;
+  const writeDisabled = loading || sessionLoading || !isOperator || mergePreview !== null;
   const saveDisabled = writeDisabled || serverNetworkMatches !== true || networkMismatch || sensitivePayload;
 
   /** Assemble the unsaved draft policy from the current editor state. */
   function buildDraftPolicy(base: PolicyConfig): PolicyConfig {
-    return {
+    return withDerivedCapStroops({
       ...base,
       allowedDomains: textToList(allowedDomains),
       blockedDomains: textToList(blockedDomains),
       allowedTools: textToList(allowedTools),
       blockedTools: textToList(blockedTools),
-    };
+    });
   }
 
   /** Serialized current draft — binds any validation result to the exact document it checked. */
@@ -336,6 +375,7 @@ export function PolicyEditor({
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
       setConflict(null);
+      setMergePreview(null);
       setValidationGate(INITIAL_POLICY_VALIDATION_GATE);
       invalidateSimulation();
       setStatus("Policy loaded.");
@@ -382,6 +422,7 @@ export function PolicyEditor({
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
       setConflict(null);
+      setMergePreview(null);
       setValidationGate(INITIAL_POLICY_VALIDATION_GATE);
       invalidateSimulation();
       setStatus("Reloaded latest policy from server. Local edits discarded — please re-enter your changes.");
@@ -409,6 +450,104 @@ export function PolicyEditor({
 
     await postPolicyUpdate(buildDraftPolicy(policy), "Policy updated successfully.");
   }
+
+  async function prepareConflictMerge() {
+    if (!policy || !baselinePolicy) {
+      setStatus("Cannot reconcile this conflict because the loaded policy baseline is unavailable. Reload the latest policy.");
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const response = await fetch("/api/policy", { cache: "no-store" });
+      const payload = (await response.json()) as PolicyResponse;
+
+      if (!response.ok || payload.error || !payload.policy || typeof payload.version !== "number") {
+        setStatus(payload.error ?? "Failed to load the latest policy for reconciliation.");
+        return;
+      }
+
+      const localPolicy = buildDraftPolicy(policy);
+      const merge = mergePolicyThreeWay(baselinePolicy, localPolicy, payload.policy);
+      const choices: PolicyMergeChoices = {};
+      for (const mergeConflict of merge.conflicts) {
+        choices[mergeConflict.field] = "server";
+      }
+
+      setMergePreview({
+        basePolicy: baselinePolicy,
+        localPolicy,
+        latestPolicy: payload.policy,
+        latestVersion: payload.version,
+        latestUpdatedAt: payload.updatedAt ?? null,
+        choices,
+      });
+      setStatus(
+        `Compared your draft with the latest policy v${payload.version}. Review the merge choices before applying.`,
+      );
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Unexpected policy reconciliation error.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function chooseMergeValue(field: PolicyMergeField, choice: PolicyMergeChoice) {
+    setMergePreview((current) =>
+      current ? { ...current, choices: { ...current.choices, [field]: choice } } : current,
+    );
+  }
+
+  function applyConflictMerge() {
+    if (!mergePreview) return;
+
+    const merged = mergePolicyThreeWay(
+      mergePreview.basePolicy,
+      mergePreview.localPolicy,
+      mergePreview.latestPolicy,
+      mergePreview.choices,
+    ).policy;
+
+    setPolicy(merged);
+    setBaselinePolicy(mergePreview.latestPolicy);
+    setAllowedDomains(listToText(merged.allowedDomains));
+    setBlockedDomains(listToText(merged.blockedDomains));
+    setAllowedTools(listToText(merged.allowedTools));
+    setBlockedTools(listToText(merged.blockedTools));
+    setUpdatedAt(mergePreview.latestUpdatedAt);
+    setVersion(mergePreview.latestVersion);
+    setConflict(null);
+    setMergePreview(null);
+    setValidationGate(INITIAL_POLICY_VALIDATION_GATE);
+    invalidateSimulation();
+    setConflictRemoval(null);
+    setRollbackPreview(null);
+    setRollbackPreviewVersion(null);
+    setRollbackPreviewStatus(null);
+    setStatus(
+      `Merged into an unsaved draft based on v${mergePreview.latestVersion}. Review the draft and click Save Policy to save it.`,
+    );
+  }
+
+  const mergeResult = mergePreview
+    ? mergePolicyThreeWay(
+        mergePreview.basePolicy,
+        mergePreview.localPolicy,
+        mergePreview.latestPolicy,
+        mergePreview.choices,
+      )
+    : null;
+  const autoMergedFields =
+    mergePreview && mergeResult
+      ? POLICY_MERGE_FIELDS.filter((field) => {
+          const hasConflict = mergeResult.conflicts.some((conflictField) => conflictField.field === field);
+          const localChanged =
+            JSON.stringify(mergePreview.basePolicy[field]) !== JSON.stringify(mergePreview.localPolicy[field]);
+          const serverChanged =
+            JSON.stringify(mergePreview.basePolicy[field]) !== JSON.stringify(mergePreview.latestPolicy[field]);
+          return !hasConflict && (localChanged || serverChanged);
+        })
+      : [];
 
   function resetActivationGate() {
     setValidationGate(INITIAL_POLICY_VALIDATION_GATE);
@@ -443,7 +582,7 @@ export function PolicyEditor({
         if (conflictBody.code === "NETWORK_MISMATCH") {
           setServerNetworkMatches(false);
           setStatus(conflictBody.error ?? "Server network changed. Saving is disabled.");
-          return;
+          return false;
         }
         const expectedVersion =
           conflictBody.expectedVersion ?? version ?? -1;
@@ -491,6 +630,7 @@ export function PolicyEditor({
       setBlockedTools(listToText(payload.policy.blockedTools));
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
+      setMergePreview(null);
       setStatus(successStatus);
       resetActivationGate();
       invalidateSimulation();
@@ -768,6 +908,7 @@ export function PolicyEditor({
       setBlockedTools(listToText(payload.policy.blockedTools));
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
+      setMergePreview(null);
       setRollbackPreview(null);
       setRollbackPreviewVersion(null);
       setRollbackPreviewStatus(null);
@@ -817,6 +958,7 @@ export function PolicyEditor({
       invalidateSimulation();
       if (accountKey) clearPolicyDraftsForAccount(getPolicyDraftStorage(), accountKey);
       setDraftRecovery(null);
+      setMergePreview(null);
       setStatus("Policy imported successfully.");
       await loadHistory();
     } catch (error) {
@@ -1111,6 +1253,7 @@ export function PolicyEditor({
           <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
             <p className="text-sm text-[hsl(var(--muted-foreground))]">Per-transaction cap</p>
             <Input
+              data-testid="per-tx-cap-input"
               type="number"
               value={policy?.perTxCapXLM ?? 0}
               disabled={writeDisabled}
@@ -1123,6 +1266,7 @@ export function PolicyEditor({
           <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
             <p className="text-sm text-[hsl(var(--muted-foreground))]">Daily spending cap</p>
             <Input
+              data-testid="daily-cap-input"
               type="number"
               value={policy?.dailyCapXLM ?? 0}
               disabled={writeDisabled}
@@ -1602,7 +1746,7 @@ export function PolicyEditor({
       </Card>
 
       <div className="flex gap-2">
-        <Button onClick={savePolicy} disabled={saveDisabled}>Save Policy</Button>
+        <Button data-testid="save-policy-button" onClick={savePolicy} disabled={saveDisabled}>Save Policy</Button>
         <Button
           data-testid="validate-draft-button"
           variant="outline"
@@ -1666,6 +1810,15 @@ export function PolicyEditor({
               <Button
                 size="sm"
                 variant="outline"
+                onClick={prepareConflictMerge}
+                disabled={loading}
+                data-testid="reconcile-policy-conflict-button"
+              >
+                Reconcile local changes
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
                 onClick={discardLocalChangesAndReload}
                 disabled={loading}
                 data-testid="reload-latest-policy-button"
@@ -1679,6 +1832,107 @@ export function PolicyEditor({
                 disabled={loading}
               >
                 Dismiss
+              </Button>
+            </div>
+          </AlertDescription>
+        </Alert>
+      ) : null}
+
+      {mergePreview && mergeResult ? (
+        <Alert className="border-amber-500/40 bg-amber-500/10" data-testid="policy-merge-preview">
+          <AlertTitle>Three-way merge preview against v{mergePreview.latestVersion}</AlertTitle>
+          <AlertDescription>
+            <p>
+              Non-overlapping changes are preselected. Review any overlapping fields below. Applying this
+              preview only updates the unsaved draft; it does not save or activate the policy.
+            </p>
+            {autoMergedFields.length > 0 ? (
+              <div className="mt-2" data-testid="policy-merge-auto-changes">
+                <p className="font-medium">Automatically selected changes:</p>
+                <ul className="list-disc pl-5">
+                  {autoMergedFields.map((field) => {
+                    const localChanged =
+                      JSON.stringify(mergePreview.basePolicy[field]) !==
+                      JSON.stringify(mergePreview.localPolicy[field]);
+                    const serverChanged =
+                      JSON.stringify(mergePreview.basePolicy[field]) !==
+                      JSON.stringify(mergePreview.latestPolicy[field]);
+                    const source =
+                      localChanged && serverChanged
+                        ? "Both operators made the same change"
+                        : localChanged
+                          ? "Local change"
+                          : "Server change";
+                    return (
+                      <li key={field}>
+                        {source}: {POLICY_MERGE_FIELD_LABELS[field]} —{" "}
+                        <code>{formatMergeValue(mergeResult.policy[field])}</code>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ) : null}
+            {mergeResult.conflicts.length === 0 ? (
+              <p className="mt-2">No overlapping field changes were found.</p>
+            ) : (
+              <div className="mt-3 space-y-3">
+                {mergeResult.conflicts.map((mergeConflict) => {
+                  const choice = mergePreview.choices[mergeConflict.field] ?? "server";
+                  return (
+                    <fieldset
+                      key={mergeConflict.field}
+                      className="rounded-md border border-[hsl(var(--border))] p-3"
+                    >
+                      <legend className="px-1 font-medium">
+                        {POLICY_MERGE_FIELD_LABELS[mergeConflict.field]}
+                      </legend>
+                      <label className="mt-1 flex items-start gap-2">
+                        <input
+                          type="radio"
+                          name={`merge-choice-${mergeConflict.field}`}
+                          data-testid={`merge-local-${mergeConflict.field}`}
+                          checked={choice === "local"}
+                          onChange={() => chooseMergeValue(mergeConflict.field, "local")}
+                        />
+                        <span>
+                          Keep local: <code>{formatMergeValue(mergeConflict.localValue)}</code>
+                        </span>
+                      </label>
+                      <label className="mt-1 flex items-start gap-2">
+                        <input
+                          type="radio"
+                          name={`merge-choice-${mergeConflict.field}`}
+                          data-testid={`merge-server-${mergeConflict.field}`}
+                          checked={choice === "server"}
+                          onChange={() => chooseMergeValue(mergeConflict.field, "server")}
+                        />
+                        <span>
+                          Keep server: <code>{formatMergeValue(mergeConflict.serverValue)}</code>
+                        </span>
+                      </label>
+                    </fieldset>
+                  );
+                })}
+              </div>
+            )}
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                onClick={applyConflictMerge}
+                disabled={loading}
+                data-testid="apply-policy-merge-button"
+              >
+                Use merged draft
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setMergePreview(null)}
+                disabled={loading}
+                data-testid="cancel-policy-merge-button"
+              >
+                Cancel
               </Button>
             </div>
           </AlertDescription>

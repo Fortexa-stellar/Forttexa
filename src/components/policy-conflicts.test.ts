@@ -251,7 +251,13 @@ describe("policy conflicts in the editor", () => {
 
     press(byTestId("validate-draft-button"));
     await settle();
-    expect(JSON.parse(requests("POST")[0][1]!.body as string)).toEqual({ policy: POLICY });
+    expect(JSON.parse(requests("POST")[0][1]!.body as string)).toEqual({
+      policy: {
+        ...POLICY,
+        perTxCapStroops: "1000000000",
+        dailyCapStroops: "2000000000",
+      },
+    });
   });
 
   it("lets a viewer inspect conflicts without editing them", async () => {

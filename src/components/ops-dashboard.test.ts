@@ -2,8 +2,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-// Mock global.fetch
 const fetchMock = vi.fn();
+// Mock global.fetch
 global.fetch = fetchMock;
 
 // Mock window/global interval/clear
@@ -24,15 +24,15 @@ vi.stubGlobal("window", {
 // Mock lucide-react to avoid importing SVG logic
 vi.mock("lucide-react", () => {
   return {
-    AlertTriangle: () => null,
-    CheckCircle2: () => null,
-    Clock3: () => null,
-    Database: () => null,
-    HelpCircle: () => null,
-    Shield: () => null,
-    ShieldAlert: () => null,
-    ShieldCheck: () => null,
-    ShieldOff: () => null,
+  AlertTriangle: () => null,
+  CheckCircle2: () => null,
+  Clock3: () => null,
+  Database: () => null,
+  HelpCircle: () => null,
+  Shield: () => null,
+  ShieldAlert: () => null,
+  ShieldCheck: () => null,
+  ShieldOff: () => null,
   };
 });
 
@@ -78,9 +78,7 @@ vi.mock("react", async () => {
     useEffect: (effect: () => void) => {
       mockEffectCb = effect;
     },
-    useMemo: (factory: () => unknown) => {
-      return factory();
-    },
+    useMemo: (factory: () => unknown) => factory(),
   };
 });
 
@@ -93,6 +91,7 @@ async function flushPromises() {
 
 type HealthState = { ok: boolean; timestamp: string; env: Record<string, boolean>; blocklist: Record<string, unknown> } | null;
 type MetricsState = { timestamp?: string | null; totals: { totalCount: number; errorCount: number; errorRate: number }; routes: unknown[] } | null;
+type AuditCountState = { count: number; timestamp: string } | null;
 
 describe("OpsDashboard metrics collection time", () => {
   beforeEach(() => {
@@ -116,12 +115,12 @@ describe("OpsDashboard metrics collection time", () => {
 
   const getHealth = () => states[0] as HealthState;
   const getMetrics = () => states[1] as MetricsState;
-  const getTxCount = () => states[3] as number | null;
+  const getTxCount = () => states[3] as AuditCountState;
   const getError = () => states[5] as string | null;
   const getLoading = () => states[6] as boolean;
   const getTxLoading = () => states[7] as boolean;
 
-  function setupSuccessfulFetch() {
+  function setupSuccessfulFetch(countRequestFails = false) {
     fetchMock.mockImplementation((url: string) => {
       if (url.includes("/api/health")) {
         return Promise.resolve({
@@ -133,6 +132,7 @@ describe("OpsDashboard metrics collection time", () => {
               timestamp: "2026-06-29T23:56:21Z",
               env: { hasGroqKey: true, hasAuthSecret: true, hasHorizonUrl: true },
               blocklist: { configured: true, lastRefreshAt: "2026-06-29T23:00:00Z", domainCount: 42, lastError: null },
+              dependencies: { storage: "healthy", horizon: "healthy", blocklist: "healthy", groq: "healthy" },
             }),
         });
       }
@@ -148,16 +148,30 @@ describe("OpsDashboard metrics collection time", () => {
             }),
         });
       }
-      if (url.includes("/api/audit/export")) {
+      if (url.includes("/api/audit/count")) {
+        return Promise.resolve({
+          ok: !countRequestFails,
+          status: countRequestFails ? 500 : 200,
+          json: () =>
+            Promise.resolve(
+              countRequestFails
+                ? {}
+                : { count: 1, timestamp: "2026-06-29T23:56:21Z" },
+            ),
+        });
+      }
+      if (url.includes("/api/audit/integrity")) {
         return Promise.resolve({
           ok: true,
           json: () =>
             Promise.resolve({
+              valid: true,
+              checkedEntries: 0,
+              legacyEntries: 0,
+              firstBrokenEntryId: null,
+              reason: null,
               scope: "all",
-              exportedBy: "admin",
-              entriesByUser: {
-                user1: [{ stellarTxHash: "tx1" }],
-              },
+              timestamp: "2026-06-29T23:56:21Z",
             }),
         });
       }
@@ -167,7 +181,7 @@ describe("OpsDashboard metrics collection time", () => {
 
   function setupFailedFetch() {
     fetchMock.mockImplementation((url: string) => {
-      if (url.includes("/api/health") || url.includes("/api/metrics")) {
+      if (url.includes("/api/health") || url.includes("/api/metrics") || url.includes("/api/audit/count")) {
         return Promise.resolve({
           ok: false,
           status: 500,
@@ -192,11 +206,8 @@ describe("OpsDashboard metrics collection time", () => {
     hookIndex = 0;
     OpsDashboard({});
 
-    // Trigger the effect callback
     expect(mockEffectCb).not.toBeNull();
     mockEffectCb!();
-
-    // Wait for the async loadCore to complete
     await flushPromises();
 
     expect(getLoading()).toBe(false);
@@ -216,17 +227,12 @@ describe("OpsDashboard metrics collection time", () => {
 
     expect(mockEffectCb).not.toBeNull();
     mockEffectCb!();
-
     await flushPromises();
     expect(getMetrics()?.timestamp).toBe("2026-06-29T23:56:21Z");
 
-    // Advance time and trigger interval refresh
     vi.setSystemTime(new Date("2026-06-29T23:56:30.000Z"));
     expect(mockIntervals.length).toBe(1);
-
-    // Call the interval refresh callback
     mockIntervals[0].fn();
-
     await flushPromises();
 
     expect(getMetrics()?.timestamp).toBe("2026-06-29T23:56:21Z");
@@ -241,23 +247,37 @@ describe("OpsDashboard metrics collection time", () => {
 
     expect(mockEffectCb).not.toBeNull();
     mockEffectCb!();
-
     await flushPromises();
     expect(getMetrics()?.timestamp).toBe("2026-06-29T23:56:21Z");
 
-    // Setup failed fetch for next refresh
     setupFailedFetch();
-
-    // Advance time and trigger interval refresh
     vi.setSystemTime(new Date("2026-06-29T23:56:45.000Z"));
     expect(mockIntervals.length).toBe(1);
     mockIntervals[0].fn();
-
     await flushPromises();
 
-    // Timestamp should remain unchanged
     expect(getMetrics()?.timestamp).toBe("2026-06-29T23:56:21Z");
     expect(getError()).toBe("Failed to fetch ops telemetry.");
+  });
+
+  it("should use the count endpoint and show unavailable instead of zero after a failed count refresh", async () => {
+    setupSuccessfulFetch();
+
+    hookIndex = 0;
+    OpsDashboard({});
+    expect(mockEffectCb).not.toBeNull();
+    mockEffectCb!();
+    await flushPromises();
+
+    expect(getTxCount()?.count).toBe(1);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/api/audit/export"))).toBe(false);
+
+    setupSuccessfulFetch(true);
+    mockIntervals[0].fn();
+    await flushPromises();
+
+    expect(getTxCount()).toBeNull();
+    expect(getTxLoading()).toBe(false);
   });
 
   it("should keep existing dashboard behavior unchanged", async () => {
@@ -268,14 +288,13 @@ describe("OpsDashboard metrics collection time", () => {
 
     expect(mockEffectCb).not.toBeNull();
     mockEffectCb!();
-
     await flushPromises();
 
     expect(getHealth()).not.toBeNull();
     expect(getHealth()!.ok).toBe(true);
     expect(getMetrics()).not.toBeNull();
     expect(getMetrics()!.totals.totalCount).toBe(10);
-    expect(getTxCount()).toBe(1);
+    expect(getTxCount()?.count).toBe(1);
     expect(getTxLoading()).toBe(false);
   });
 
