@@ -26,6 +26,8 @@ function readNumberFlag(args: string[], name: string, fallback: number): number 
 }
 
 async function main() {
+  // This standalone report only uses offline inputs.
+  delete process.env.FORTEXA_BLOCKLIST_URL;
   const args = process.argv.slice(2);
   const perTx = readNumberFlag(args, "--per-tx", defaultPolicyConfig.perTxCapXLM);
   const daily = readNumberFlag(args, "--daily", defaultPolicyConfig.dailyCapXLM);

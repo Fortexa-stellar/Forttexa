@@ -113,12 +113,17 @@ export function verifyAndRedactExport(
     a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0,
   );
 
-  const verification = verifyHashChain(ordered);
-  if (!verification.valid) {
+  const isValid = verifyHashChain(
+    ordered.map((entry) => ({
+      hash: entry.entryHash ?? "",
+      previousHash: entry.previousHash ?? GENESIS_HASH,
+    })),
+  );
+  if (!isValid) {
     return {
       ok: false,
       code: "CHAIN_INVALID",
-      error: verification.reason ?? "Audit hash chain failed verification.",
+      error: "Audit hash chain failed verification.",
     };
   }
 

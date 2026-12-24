@@ -69,11 +69,16 @@ describe("audit-store append serialization", () => {
 
     const entries = await listAuditEntries(USER_ID);
     const verification = verifyHashChain(
-      [...entries].sort((left, right) => left.timestamp.localeCompare(right.timestamp)),
+      [...entries]
+        .sort((left, right) => left.timestamp.localeCompare(right.timestamp))
+        .map((entry) => ({
+        hash: entry.entryHash ?? "",
+        previousHash: entry.previousHash ?? GENESIS_HASH,
+        })),
     );
 
     expect(entries).toHaveLength(12);
-    expect(verification.valid).toBe(true);
+    expect(verification).toBe(true);
     const ascending = [...entries].sort((left, right) => left.timestamp.localeCompare(right.timestamp));
     expect(ascending[0]?.previousHash).toBe(GENESIS_HASH);
     for (let index = 1; index < ascending.length; index++) {
@@ -185,7 +190,14 @@ describe("audit-store append serialization", () => {
     renameSpy.mockRestore();
     const entries = await listAuditEntries(USER_ID);
     expect(entries).toHaveLength(1);
-    expect(verifyHashChain(entries).valid).toBe(true);
+    expect(
+      verifyHashChain(
+        entries.map((entry) => ({
+          hash: entry.entryHash ?? "",
+          previousHash: entry.previousHash ?? GENESIS_HASH,
+        })),
+      ),
+    ).toBe(true);
   });
 
   it("rolls back a failed database insert and does not fall back to a file append", async () => {
