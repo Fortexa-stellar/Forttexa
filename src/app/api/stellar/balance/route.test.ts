@@ -12,16 +12,7 @@ vi.mock("@/lib/storage/user-wallet-store", () => ({
   upsertUserWallet: vi.fn(),
 }));
 vi.mock("@/lib/stellar/client", () => ({
-  getNativeAccountSnapshot: async () => ({
-    balance: "5.0",
-    baseReserveStroops: "5000000",
-    subentryCount: 0,
-    numSponsoring: 0,
-    numSponsored: 0,
-    buyingLiabilities: "0",
-    sellingLiabilities: "0",
-    fetchedAt: "2026-01-01T00:00:00.000Z",
-  }),
+  getNativeBalance: async () => "5.0",
 }));
 
 const previousHorizon = process.env.STELLAR_HORIZON_URL;

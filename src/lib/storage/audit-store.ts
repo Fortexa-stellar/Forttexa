@@ -1,8 +1,9 @@
 import { promises as fs } from "node:fs";
 import { randomUUID } from "node:crypto";
 
-import { GENESIS_HASH, computeEntryHash } from "@/lib/audit/hash-chain";
+import { GENESIS_HASH, computeEntryHash, verifyHashChain } from "@/lib/audit/hash-chain";
 import type { AuditPagination } from "@/lib/audit/pagination";
+import type { AuditWindow } from "@/lib/audit/decision-summary";
 import { runWithDatabase, runWithDatabaseStrict } from "@/lib/storage/db";
 import { getFortexaStoreDir, getFortexaStorePath, resolveContainedStorePath } from "@/lib/storage/paths";
 import type { ContainedStorePath } from "@/lib/storage/paths";
@@ -102,12 +103,17 @@ export function verifyAndRedactExport(
     a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0,
   );
 
-  const verification = verifyHashChain(ordered);
-  if (!verification.valid) {
+  const isValid = verifyHashChain(
+    ordered.map((entry) => ({
+      hash: entry.entryHash ?? "",
+      previousHash: entry.previousHash ?? GENESIS_HASH,
+    })),
+  );
+  if (!isValid) {
     return {
       ok: false,
       code: "CHAIN_INVALID",
-      error: verification.error ?? "Audit hash chain failed verification.",
+      error: "Audit hash chain failed verification.",
     };
   }
 
@@ -199,9 +205,41 @@ function nextAuditTimestamp(timestamp: string, previousTimestamp?: string) {
   return new Date(Math.max(requested, previous + 1)).toISOString();
 }
 
+/**
+ * Single-record lookup scoped to the owner. `user_id` is always part of the
+ * query, so a record belonging to another account is indistinguishable from a
+ * record that does not exist.
+ */
+export async function getAuditEntryForUser(
+  userId: string,
+  entryId: string,
+): Promise<AuditEntry | null> {
+  if (!userId || !entryId) return null;
+
+  const db = await runWithDatabase("getAuditEntryForUser", async (pool) => {
+    const result = await pool.query<{ payload: AuditEntry }>(
+      `
+        SELECT payload
+        FROM fortexa_audit_entries
+        WHERE user_id = $1 AND id = $2
+        LIMIT 1
+      `,
+      [userId, entryId],
+    );
+
+    return result.rows[0]?.payload ?? null;
+  });
+
+  if (db.available) {
+    return db.value;
+  }
+
+  const store = await readStore();
+  return (store.auditByUser[userId] ?? []).find((entry) => entry.id === entryId) ?? null;
+}
+
 export async function getAuditEntryById(userId: string, entryId: string) {
-  const entries = await listAuditEntries(userId);
-  return entries.find((entry) => entry.id === entryId);
+  return (await getAuditEntryForUser(userId, entryId)) ?? undefined;
 }
 
 export async function listAuditEntries(
@@ -244,6 +282,89 @@ export async function listAuditEntries(
   return pagination
     ? filtered.slice(pagination.offset, pagination.offset + pagination.limit)
     : filtered;
+}
+
+/** Read only the signed-in user's entries in a validated, bounded UTC day window. */
+export async function listAuditEntriesInWindow(userId: string, window: AuditWindow): Promise<AuditEntry[]> {
+  const db = await runWithDatabase("listAuditEntriesInWindow", async (pool) => {
+    const result = await pool.query<{ payload: AuditEntry }>(
+      `SELECT payload FROM fortexa_audit_entries
+       WHERE user_id = $1 AND timestamp >= $2::timestamptz AND timestamp < $3::timestamptz
+       ORDER BY timestamp DESC, chain_sequence DESC`,
+      [userId, window.start, window.endExclusive],
+    );
+    return result.rows.map((row) => row.payload);
+  });
+  if (db.available) return db.value;
+
+  const store = await readStore();
+  return (store.auditByUser[userId] ?? [])
+    .filter((entry) => entry.timestamp >= window.start && entry.timestamp < window.endExclusive)
+    .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+}
+
+export const RELATED_TRIGGER_CODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+/**
+ * Related decisions by policy trigger (#87): other audit entries for the same
+ * user whose `triggeredPolicies` contains the exact trigger code.
+ *
+ * Exact element match only — `LIMIT` must not match `LIMIT_EXCEEDED`, and a
+ * code that appears only in `riskFindings` never matches. The database and
+ * file implementations apply the same filtering and ordering (timestamp
+ * descending, id descending as the tiebreak) and the same bounded
+ * pagination, so a page means the same thing on either store.
+ */
+export function entryMatchesTrigger(entry: AuditEntry, triggerCode: string): boolean {
+  return (
+    Array.isArray(entry.triggeredPolicies) &&
+    entry.triggeredPolicies.some((code) => code === triggerCode)
+  );
+}
+
+function compareRelatedEntries(a: AuditEntry, b: AuditEntry): number {
+  if (a.timestamp !== b.timestamp) return a.timestamp < b.timestamp ? 1 : -1;
+  if (a.id !== b.id) return a.id < b.id ? 1 : -1;
+  return 0;
+}
+
+export async function listRelatedAuditEntries(
+  userId: string,
+  triggerCode: string,
+  pagination: AuditPagination,
+  options: { excludeEntryId?: string } = {},
+): Promise<AuditEntry[]> {
+  const excludeEntryId = options.excludeEntryId ?? null;
+  const db = await runWithDatabase("listRelatedAuditEntries", async (pool) => {
+    const result = await pool.query<{ payload: AuditEntry }>(
+      `
+        SELECT payload
+        FROM fortexa_audit_entries
+        WHERE user_id = $1
+          AND payload -> 'triggeredPolicies' @> jsonb_build_array($2::text)
+          AND ($3::text IS NULL OR id <> $3)
+        ORDER BY timestamp DESC, id DESC
+        LIMIT $4 OFFSET $5
+      `,
+      [userId, triggerCode, excludeEntryId, pagination.limit, pagination.offset],
+    );
+    return result.rows.map((row) => row.payload);
+  });
+
+  if (db.available) {
+    return db.value;
+  }
+
+  const store = await readStore();
+  const entries = store.auditByUser[userId] ?? [];
+  return entries
+    .filter(
+      (entry) =>
+        entryMatchesTrigger(entry, triggerCode) &&
+        (excludeEntryId === null || entry.id !== excludeEntryId),
+    )
+    .sort(compareRelatedEntries)
+    .slice(pagination.offset, pagination.offset + pagination.limit);
 }
 
 export async function listAllAuditEntriesByUser(filter?: AuditFilter) {
@@ -293,6 +414,32 @@ export async function listAllAuditEntriesByUser(filter?: AuditFilter) {
   }
 
   return result;
+}
+
+export async function countAuditEntriesWithStellarTxHash(): Promise<number> {
+  const db = await runWithDatabase(
+    "countAuditEntriesWithStellarTxHash",
+    async (pool) => {
+      const result = await pool.query<{ count: string | number }>(
+        `
+        SELECT COUNT(*) AS count
+        FROM fortexa_audit_entries
+        WHERE NULLIF(payload ->> 'stellarTxHash', '') IS NOT NULL
+      `,
+      );
+      return Number(result.rows[0]?.count ?? 0);
+    },
+  );
+
+  if (db.available) {
+    return db.value;
+  }
+
+  const store = await readStore();
+  return Object.values(store.auditByUser).reduce(
+    (count, entries) => count + entries.filter((entry) => Boolean(entry.stellarTxHash)).length,
+    0,
+  );
 }
 
 export async function appendAuditEntry(userId: string, entry: AuditEntry) {

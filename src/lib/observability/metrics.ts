@@ -199,7 +199,7 @@ function pruneRecentSeries(nowMs: number) {
   const oldestBucket = Math.floor((nowMs - RECENT_ERROR_WINDOW_MS) / RECENT_ERROR_BUCKET_MS);
   for (const [key, series] of recentSeries.entries()) {
     for (const bucketStart of series.buckets.keys()) {
-      if (bucketStart < oldestBucket) series.buckets.delete(bucketStart);
+      if (bucketStart <= oldestBucket) series.buckets.delete(bucketStart);
     }
     if (series.buckets.size === 0) recentSeries.delete(key);
   }
@@ -281,6 +281,7 @@ export function recordApiMetric(input: {
   const responseClass = responseClassForStatus(input.statusCode);
   const recentKey = `${sanitizedMethod}:${sanitizedRoute}:${responseClass}`;
 
+  pruneRecentSeries(nowMs);
   if (!recentSeries.has(recentKey) && recentSeries.size >= MAX_RECENT_ERROR_SERIES) {
     // Recent API/error series share the fixed route×method×class budget.
   } else {
@@ -296,7 +297,7 @@ export function recordApiMetric(input: {
     series.buckets.set(bucketStart, bucket);
     recentSeries.set(recentKey, series);
   }
-  pruneRecentSeries(nowMs);
+
 
   // Cardinality guard: drop new series once MAX_CARDINALITY is reached
   if (!buckets.has(key) && buckets.size >= MAX_CARDINALITY) {

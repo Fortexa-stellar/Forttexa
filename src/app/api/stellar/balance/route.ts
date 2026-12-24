@@ -4,7 +4,7 @@ import { requireAuth } from "@/lib/auth/require-auth";
 import { getWalletFromSession } from "@/lib/auth/session-wallet";
 import { checkBlocklist } from "@/lib/security/blocklist";
 import { securityHeadersForRequest } from "@/lib/security/headers";
-import { getNativeAccountSnapshot } from "@/lib/stellar/client";
+import { getNativeBalance } from "@/lib/stellar/client";
 import { resolveStellarNetworkConfig } from "@/lib/stellar/network-config";
 import { getUserWallet, upsertUserWallet } from "@/lib/storage/user-wallet-store";
 
@@ -73,7 +73,7 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const account = await getNativeAccountSnapshot(publicKey);
+    const balance = await getNativeBalance(publicKey);
     return NextResponse.json({
       configured: true,
       userId,
@@ -81,8 +81,7 @@ export async function GET(request: NextRequest) {
       provider: assignedWallet.provider ?? "unknown",
       network,
       publicKey,
-      balance: account.balance,
-      account,
+      balance,
     }, { headers: securityHeadersForRequest(request) });
   } catch (error) {
     return NextResponse.json(

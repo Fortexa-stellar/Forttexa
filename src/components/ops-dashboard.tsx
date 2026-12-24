@@ -5,7 +5,15 @@ import type { ReactNode } from "react";
 import { AlertTriangle, CheckCircle2, Clock3, Database, HelpCircle, Shield, ShieldAlert, ShieldCheck, ShieldOff } from "lucide-react";
 import { Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
+import { MetricIntervalsTable } from "@/components/metric-intervals-table";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  INITIAL_METRIC_INTERVALS,
+  reduceMetricIntervals,
+  type MetricIntervalState,
+  type MetricObservation,
+} from "@/lib/observability/metric-intervals";
+import { SubmitLeasePanel } from "@/components/submit-lease-panel";
 import type { MetricsSnapshot, OpsCounters } from "@/lib/observability/metrics";
 
 type BlocklistHealth = {
@@ -46,10 +54,9 @@ type IntegrityResponse = {
 
 type MetricsResponse = Omit<MetricsSnapshot, "timestamp"> & { timestamp?: string | null };
 
-type AuditExportResponse = {
-  scope: "all";
-  exportedBy: string;
-  entriesByUser: Record<string, Array<{ stellarTxHash?: string }>>;
+type AuditCountResponse = {
+  count: number;
+  timestamp: string;
 };
 
 type MetricSample = {
@@ -146,12 +153,13 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [metrics, setMetrics] = useState<MetricsResponse | null>(initialMetrics ?? null);
   const [integrity, setIntegrity] = useState<IntegrityResponse | null>(null);
-  const [txCount, setTxCount] = useState<number | null>(null);
+  const [txCount, setTxCount] = useState<AuditCountResponse | null>(null);
   const [samples, setSamples] = useState<MetricSample[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [txLoading, setTxLoading] = useState(true);
   const [integrityLoading, setIntegrityLoading] = useState(true);
+  const [metricIntervals, setMetricIntervals] = useState<MetricIntervalState>(INITIAL_METRIC_INTERVALS);
   const [recentSort, setRecentSort] = useState<{ key: "route" | "count" | "errorRate"; ascending: boolean }>({
     key: "errorRate",
     ascending: false,
@@ -159,27 +167,43 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
 
   useEffect(() => {
     let cancelled = false;
+    let latestPoll = 0;
+    let latestAppliedPoll = 0;
+
+    /** Polls can overlap when a response is slow; a late one must not rewrite history. */
+    function applyObservation(poll: number, observation: MetricObservation) {
+      if (cancelled || poll < latestAppliedPoll) {
+        return;
+      }
+      latestAppliedPoll = poll;
+      setMetricIntervals((current) => reduceMetricIntervals(current, observation));
+    }
 
     async function loadTxCount() {
       setTxLoading(true);
 
       try {
-        const auditResponse = await fetch("/api/audit/export?format=json&scope=all", { cache: "no-store" });
+        const auditResponse = await fetch("/api/audit/count", { cache: "no-store" });
 
         if (!auditResponse.ok) {
           throw new Error("Failed to fetch signed transaction count.");
         }
 
-        const auditPayload = (await auditResponse.json()) as AuditExportResponse;
-        const extractedTxCount = Object.values(auditPayload.entriesByUser)
-          .flatMap((entries) => entries)
-          .filter((entry) => Boolean(entry.stellarTxHash)).length;
+        const auditPayload = (await auditResponse.json()) as AuditCountResponse;
+        if (
+          !Number.isInteger(auditPayload.count) ||
+          auditPayload.count < 0 ||
+          typeof auditPayload.timestamp !== "string" ||
+          Number.isNaN(Date.parse(auditPayload.timestamp))
+        ) {
+          throw new Error("Invalid signed transaction count response.");
+        }
 
         if (cancelled) {
           return;
         }
 
-        setTxCount(extractedTxCount);
+        setTxCount(auditPayload);
       } catch {
         if (!cancelled) {
           setTxCount(null);
@@ -217,19 +241,37 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
       }
     }
 
+    async function loadMetrics(): Promise<MetricsResponse> {
+      latestPoll += 1;
+      const poll = latestPoll;
+
+      try {
+        const metricsResponse = await fetch("/api/metrics", { cache: "no-store" });
+        if (!metricsResponse.ok) {
+          throw new Error("Failed to fetch ops telemetry.");
+        }
+
+        const metricsPayload = (await metricsResponse.json()) as MetricsResponse;
+        applyObservation(poll, { type: "sample", reading: metricsPayload, observedAtMs: Date.now() });
+        return metricsPayload;
+      } catch (metricsError) {
+        applyObservation(poll, { type: "missing", observedAtMs: Date.now() });
+        throw metricsError;
+      }
+    }
+
     async function loadCore() {
       try {
-        const [healthResponse, metricsResponse] = await Promise.all([
+        const [healthResponse, metricsPayload] = await Promise.all([
           fetch("/api/health", { cache: "no-store" }),
-          fetch("/api/metrics", { cache: "no-store" }),
+          loadMetrics(),
         ]);
 
-        if (!healthResponse.ok || !metricsResponse.ok) {
+        if (!healthResponse.ok) {
           throw new Error("Failed to fetch ops telemetry.");
         }
 
         const healthPayload = (await healthResponse.json()) as HealthResponse;
-        const metricsPayload = (await metricsResponse.json()) as MetricsResponse;
 
         if (cancelled) {
           return;
@@ -357,6 +399,8 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
         </p>
       </section>
 
+      <SubmitLeasePanel />
+
       <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         <Card>
           <CardHeader>
@@ -417,13 +461,20 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
         <Card>
           <CardHeader>
             <CardDescription>Signed TX Count</CardDescription>
-            <CardTitle className="flex items-center gap-2 text-2xl">
+            <CardTitle className="flex items-center gap-2 text-2xl" data-testid="ops-signed-tx-count">
               <Clock3 aria-hidden="true" className="h-5 w-5 text-fuchsia-300" />
-              {txLoading ? "Loading" : txCount ?? "-"}
+              {txLoading ? "Loading" : txCount?.count ?? "-"}
             </CardTitle>
           </CardHeader>
           <CardContent className="text-sm text-[hsl(var(--muted-foreground))]">
-            From audit export (`scope=all`)
+            {txCount ? (
+              <>
+                <p>From operator audit count query</p>
+                <p>Collected: {new Date(txCount.timestamp).toLocaleString()}</p>
+              </>
+            ) : (
+              <p>From operator audit count query — unavailable</p>
+            )}
           </CardContent>
         </Card>
 
@@ -597,6 +648,8 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
           </CardContent>
         </Card>
       </section>
+
+      <MetricIntervalsTable intervals={metricIntervals.intervals} />
     </div>
   );
 }

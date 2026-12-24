@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Check, Copy, RefreshCw, Wallet } from "lucide-react";
 
@@ -9,7 +9,6 @@ import { resolveWalletCardState, type WalletCardState } from "@/lib/auth/session
 import { useAuthSession } from "@/lib/auth/use-auth-session";
 import { truncateMiddle } from "@/lib/utils/format";
 import { cn } from "@/lib/utils/cn";
-import { estimateSpendableBalance, parseXlmToStroops, stroopsToXlmString } from "@/lib/stellar/stroops";
 
 type WalletData = {
   configured: boolean;
@@ -21,16 +20,6 @@ type WalletData = {
   message?: string;
   error?: string;
   network?: string;
-  account?: {
-    balance: string;
-    baseReserveStroops: string;
-    subentryCount: number;
-    numSponsoring: number;
-    numSponsored: number;
-    buyingLiabilities: string;
-    sellingLiabilities: string;
-    fetchedAt: string;
-  };
 };
 
 /** Read the account currently selected in Freighter without prompting for access. */
@@ -218,8 +207,6 @@ export function WalletStatusCard({
   const [data, setData] = useState<WalletData | null>(null);
   const [loading, setLoading] = useState(false);
   const [copyState, setCopyState] = useState<CopyState>("idle");
-  const [proposedAmount, setProposedAmount] = useState("");
-  const [proposedFee, setProposedFee] = useState("0.0000100");
   const copyResetTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -258,7 +245,7 @@ export function WalletStatusCard({
         clearTimeout(copyResetTimeout.current);
       }
     };
-  }, [connectedAccountOverride, detectedAccount, session.wallet]);
+  }, [connectedAccountOverride]);
 
   const walletState = resolveWalletCardState({
     authenticated: session.authenticated,
@@ -309,27 +296,6 @@ export function WalletStatusCard({
       copyResetTimeout.current = setTimeout(() => setCopyState("idle"), 2000);
     }
   }
-
-  const spendableEstimate = useMemo(() => {
-    if (!data?.account) return { available: false as const, reason: "missing_input" as const, stale: false };
-    if (!proposedAmount) return { available: false as const, reason: "missing_input" as const, stale: false };
-    const payment = parseXlmToStroops(proposedAmount);
-    const fee = parseXlmToStroops(proposedFee);
-    if (!payment.ok || !fee.ok) return { available: false as const, reason: "invalid_input" as const, stale: false };
-    return estimateSpendableBalance({
-      balanceStroops: data.account.balance,
-      baseReserveStroops: data.account.baseReserveStroops,
-      subentries: data.account.subentryCount,
-      sponsoring: data.account.numSponsoring,
-      sponsored: data.account.numSponsored,
-      buyingLiabilitiesStroops: data.account.buyingLiabilities,
-      sellingLiabilitiesStroops: data.account.sellingLiabilities,
-      paymentStroops: payment.stroops.toString(),
-      feeStroops: fee.stroops.toString(),
-      fetchedAt: data.account.fetchedAt,
-    });
-  }, [data, proposedAmount, proposedFee]);
-
   if (compact) {
     return (
       <div className="surface-elevated flex items-center justify-between gap-4 p-5">
@@ -393,45 +359,6 @@ export function WalletStatusCard({
           {data?.error ?? data?.message ?? "No wallet linked. Sign in with Freighter to bind your session wallet."}
         </p>
       )}
-
-      {data?.publicKey ? (
-        <div className="mt-4 rounded-xl border border-[hsl(var(--border))] p-4" data-testid="spendable-estimate">
-          <p className="text-sm font-medium">Proposed native payment</p>
-          <div className="mt-3 grid gap-3 sm:grid-cols-2">
-            <label className="text-xs text-[hsl(var(--muted-foreground))]">
-              Amount (XLM)
-              <input
-                className="mt-1 w-full rounded-md border border-[hsl(var(--border))] bg-transparent px-3 py-2 text-sm"
-                value={proposedAmount}
-                onChange={(event) => setProposedAmount(event.target.value)}
-                placeholder="0.0000000"
-              />
-            </label>
-            <label className="text-xs text-[hsl(var(--muted-foreground))]">
-              Fee (XLM)
-              <input
-                className="mt-1 w-full rounded-md border border-[hsl(var(--border))] bg-transparent px-3 py-2 text-sm"
-                value={proposedFee}
-                onChange={(event) => setProposedFee(event.target.value)}
-              />
-            </label>
-          </div>
-          {!spendableEstimate.available ? (
-            <p className="mt-3 text-sm text-amber-200" role="status">
-              Estimate unavailable: {spendableEstimate.reason === "stale" ? "network account data is stale" : "required account or proposal inputs are missing"}
-            </p>
-          ) : (
-            <dl className="mt-3 grid gap-1 text-sm sm:grid-cols-2">
-              <div><dt className="text-[hsl(var(--muted-foreground))]">Account balance</dt><dd>{stroopsToXlmString(spendableEstimate.balanceStroops)} XLM</dd></div>
-              <div><dt className="text-[hsl(var(--muted-foreground))]">Minimum reserve</dt><dd>{stroopsToXlmString(spendableEstimate.reserveStroops)} XLM</dd></div>
-              <div><dt className="text-[hsl(var(--muted-foreground))]">Buying liabilities</dt><dd>{stroopsToXlmString(spendableEstimate.buyingLiabilitiesStroops)} XLM</dd></div>
-              <div><dt className="text-[hsl(var(--muted-foreground))]">Selling liabilities</dt><dd>{stroopsToXlmString(spendableEstimate.sellingLiabilitiesStroops)} XLM</dd></div>
-              <div><dt className="text-[hsl(var(--muted-foreground))]">Spendable</dt><dd>{stroopsToXlmString(spendableEstimate.spendableStroops)} XLM</dd></div>
-              <div><dt className="text-[hsl(var(--muted-foreground))]">Remainder after payment + fee</dt><dd className={spendableEstimate.remainderStroops < 0n ? "text-rose-300" : "text-emerald-300"}>{stroopsToXlmString(spendableEstimate.remainderStroops)} XLM</dd></div>
-            </dl>
-          )}
-        </div>
-      ) : null}
 
       <WalletActionsPanel
         state={walletState}

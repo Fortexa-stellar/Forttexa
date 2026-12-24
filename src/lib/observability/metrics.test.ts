@@ -40,7 +40,7 @@ describe("observability metrics", () => {
   it("rolls recent error buckets over an injected clock and distinguishes idle windows", () => {
     recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 200, durationMs: 1, now: () => 1_000 });
     recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 500, durationMs: 1, now: () => 1_100 });
-    expect(getMetricsSnapshot(() => 62_000).recent).toEqual([]);
+    expect(getMetricsSnapshot(() => 61_000).recent).toEqual([]);
 
     recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 200, durationMs: 1, now: () => 62_000 });
     const rows = getMetricsSnapshot(() => 62_000).recent;
