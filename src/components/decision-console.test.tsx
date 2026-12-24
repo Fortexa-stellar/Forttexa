@@ -112,7 +112,7 @@ const AUDIT_ENTRY_ID = 6;
 const BUILD_AUTHORIZATION = 7;
 const QUOTE_EXPIRES_AT = 8;
 const UNSIGNED_XDR_SLOT = 12;
-const SIGNED_XDR_SLOT = 13;
+const SIGNED_XDR_SLOT = 12;
 
 const fetchMock = vi.fn();
 global.fetch = fetchMock;
@@ -172,10 +172,39 @@ function renderExecutableStep() {
     usage: { spentXLM: 0, toolCalls: 1 },
   };
   states[AUDIT_ENTRY_ID] = "audit-1";
-  states[BUILD_AUTHORIZATION] = "build-authorization";
-  states[QUOTE_EXPIRES_AT] = new Date(Date.now() + 60_000).toISOString();
+  states[7] = {
+    id: 0,
+    decisionId: "audit-1",
+    xdr: UNSIGNED_XDR,
+    sourcePublicKey: "",
+    networkPassphrase: "TESTNET",
+    quoteExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+    expiresAtMs: Date.now() + 60_000,
+    buildAuthorization: "build-authorization",
+    destination: DESTINATION,
+    amountXLM: "5",
+  };
+  states[QUOTE_EXPIRES_AT] = states[7].quoteExpiresAt;
   states[UNSIGNED_XDR_SLOT] = UNSIGNED_XDR;
   states[SIGNED_XDR_SLOT] = UNSIGNED_XDR;
+  // Keep the prepared build ref in sync with the rendered state so signing works
+  // under the test's useEffect-mocked environment.
+  const expiresAtMs = Date.parse(states[QUOTE_EXPIRES_AT] as string);
+  refs[0] = {
+    current: {
+      id: 0,
+      decisionId: "audit-1",
+      xdr: UNSIGNED_XDR,
+      sourcePublicKey: "",
+      networkPassphrase: "TESTNET",
+      quoteExpiresAt: states[QUOTE_EXPIRES_AT],
+      expiresAtMs,
+      buildAuthorization: "build-authorization",
+      destination: DESTINATION,
+      amountXLM: "5",
+    },
+  };
+  refs[1] = { current: 0 };
   return renderConsole();
 }
 
@@ -347,5 +376,39 @@ describe("DecisionConsole allowance estimate", () => {
     const click = findClickable(renderConsole(), "Run evaluation")!.props!.onClick as () => Promise<void>;
     await click();
     expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/api/decision"]);
+  });
+});
+
+describe("DecisionConsole quote expiry and single submit", () => {
+  it("discards a signature when the quote is already expired", async () => {
+    renderExecutableStep();
+    const build = refs[0].current as { expiresAtMs: number };
+    build.expiresAtMs = Date.now() - 1000;
+    states[7] = { ...(states[7] as object), expiresAtMs: build.expiresAtMs };
+    renderConsole();
+
+    freighter.signTransaction.mockResolvedValue({ signedTxXdr: "AAAA-signed-envelope", signerAddress: "" });
+    const signButton = findClickable(renderConsole(), "Sign & submit");
+    (signButton!.props!.onClick as () => void)();
+    await flush();
+
+    expect(freighter.signTransaction).not.toHaveBeenCalled();
+    expect(states[SIGNED_XDR_SLOT]).not.toBe("AAAA-signed-envelope");
+  });
+
+  it("submits a signed quote only once even when submit is retried", async () => {
+    renderExecutableStep();
+    states[SIGNED_XDR_SLOT] = "AAAA-signed-envelope";
+    renderConsole();
+
+    const firstButton = findClickable(renderConsole(), "Sign & submit");
+    (firstButton!.props!.onClick as () => void)();
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const secondButton = findClickable(renderConsole(), "Sign & submit");
+    (secondButton!.props!.onClick as () => void)();
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

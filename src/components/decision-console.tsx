@@ -127,6 +127,9 @@ export function DecisionConsole() {
   // React re-renders with `signing` still cannot open a competing wallet prompt.
   const signingRef = useRef(false);
   const evaluationInFlight = useRef(false);
+  // Single-submission invariants for a built quote.
+  const submittingRef = useRef(false);
+  const submittedBuildIdsRef = useRef<Set<number>>(new Set());
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [signError, setSignError] = useState<{ code: FreighterSignErrorCode; message: string } | null>(null);
 
@@ -178,6 +181,7 @@ export function DecisionConsole() {
     buildGenerationRef.current += 1;
     activeBuildRef.current = null;
     setActiveBuild(null);
+    submittingRef.current = false;
     setSignedXdrInput("");
     setMessage(null);
     setPreparingXdr(false);
@@ -427,6 +431,9 @@ export function DecisionConsole() {
   }
 
   async function signWithFreighter() {
+    if (!activeBuildRef.current && activeBuild) {
+      activeBuildRef.current = activeBuild;
+    }
     const build = activeBuildRef.current;
     if (!ensureOperator() || !build) return;
 
@@ -438,8 +445,12 @@ export function DecisionConsole() {
       return;
     }
 
+    if (signingRef.current) return;
+    signingRef.current = true;
+
     const generation = buildGenerationRef.current;
     setLoading(true);
+    setSigning(true);
     setMessage(null);
     setSignError(null);
     setSubmitErrorDetails(null);
@@ -474,20 +485,34 @@ export function DecisionConsole() {
       setSignedXdrInput(result.signedXdr);
       await submitSignedXdr(result.signedXdr, build.id);
     } finally {
+      signingRef.current = false;
       if (generation === buildGenerationRef.current) {
         setLoading(false);
+        setSigning(false);
       }
     }
   }
 
   async function submitSignedXdr(signedXdrArg?: string, expectedBuildId?: number) {
     if (!ensureOperator()) return;
+    if (!activeBuildRef.current && activeBuild) {
+      activeBuildRef.current = activeBuild;
+    }
     const build = activeBuildRef.current;
     if (!build) {
       setMessage("Build a payment from a current decision before submitting.");
       return;
     }
     if (expectedBuildId !== undefined && build.id !== expectedBuildId) {
+      // Stale attempt for a superseded build: discard.
+      return;
+    }
+    // Idempotency: a rebuilt quote (same build) submits at most once.
+    if (submittedBuildIdsRef.current.has(build.id)) {
+      return;
+    }
+    // In-flight lock: discard concurrent / retry attempts while one is running.
+    if (submittingRef.current) {
       return;
     }
     const signedXdr = (signedXdrArg ?? signedXdrInput).trim();
@@ -506,6 +531,9 @@ export function DecisionConsole() {
       setMessage("Payment quote expired. Rebuild the payment before submitting.");
       return;
     }
+
+    // Acquire the in-flight lock before any await.
+    submittingRef.current = true;
 
     const generation = buildGenerationRef.current;
     setLoading(true);
@@ -552,6 +580,7 @@ export function DecisionConsole() {
       }
 
       const explorerUrl = submitPayload.explorerUrl ?? getExplorerUrl(submitPayload.payment.hash);
+      submittedBuildIdsRef.current.add(build.id);
       setLastTxExplorerUrl(explorerUrl);
       setMessage(`Payment submitted: ${explorerUrl}`);
       pushToast("success", "Transaction submitted.");
@@ -560,6 +589,7 @@ export function DecisionConsole() {
         setMessage(error instanceof Error ? error.message : "Submit failed.");
       }
     } finally {
+      submittingRef.current = false;
       if (generation === buildGenerationRef.current) {
         setLoading(false);
       }
