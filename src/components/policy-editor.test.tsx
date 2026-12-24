@@ -40,8 +40,10 @@ vi.mock("@/lib/auth/use-auth-session", () => ({
 
 // Mock React state so the component can be driven without a DOM.
 let hookIndex = 0;
+let refIndex = 0;
 const states: unknown[] = [];
 const setters: Array<(value: unknown) => void> = [];
+const refs: Array<{ current: unknown }> = [];
 let mockEffectCb: (() => void) | null = null;
 
 vi.mock("react", async () => {
@@ -67,6 +69,14 @@ vi.mock("react", async () => {
     },
     useEffect: (effect: () => void) => {
       mockEffectCb = effect;
+    },
+    useRef: (initialValue: unknown) => {
+      const currentIndex = refIndex;
+      refIndex += 1;
+      if (refs.length <= currentIndex) {
+        refs.push({ current: initialValue });
+      }
+      return refs[currentIndex];
     },
     useCallback: (fn: unknown) => fn,
   };
@@ -95,7 +105,7 @@ function setupFetch(options: {
   validate?: MockResponse;
   policyPost?: MockResponse;
   compare?: MockResponse;
-  history?: Array<Record<string, unknown>>;
+  history?: unknown[];
 }) {
   fetchMock.mockImplementation(async (url: string, init?: FetchInit) => {
     const method = init?.method ?? "GET";
@@ -154,6 +164,7 @@ type Tree = { props?: Record<string, unknown> };
 
 function renderEditor() {
   hookIndex = 0;
+  refIndex = 0;
   return PolicyEditor({
     networkMatches: true,
     networkFingerprint: "testnet",
@@ -246,8 +257,10 @@ const getOpenSections = () => states[OPEN_SECTIONS_INDEX] as Record<string, bool
 describe("PolicyEditor activation gate", () => {
   beforeEach(() => {
     hookIndex = 0;
+    refIndex = 0;
     states.length = 0;
     setters.length = 0;
+    refs.length = 0;
     mockEffectCb = null;
     fetchMock.mockReset();
   });
@@ -401,6 +414,24 @@ describe("PolicyEditor activation gate", () => {
     );
   });
 });
+
+// State slot indices added by the read-only rule history panel.
+const RULE_QUERY_INDEX = 29;
+const INSPECTED_RULE_INDEX = 30;
+const INSPECTED_VERSION_INDEX = 31;
+
+const TRACE_HISTORY = [
+  {
+    version: 1,
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    policy: { ...POLICY, allowedDomains: ["api.example.com"], blockedDomains: ["malicious.com"] },
+  },
+  {
+    version: 2,
+    updatedAt: "2026-01-02T00:00:00.000Z",
+    policy: { ...POLICY, allowedDomains: [], blockedDomains: ["malicious.com", "api.example.com"] },
+  },
+];
 
 describe("PolicyEditor validation error navigation", () => {
   beforeEach(() => {
@@ -701,5 +732,73 @@ describe("PolicyEditor rollback conflict comparison view", () => {
     const emptyText = treeText(findByTestId(emptyTree, "rollback-conflict-comparison"));
     expect(emptyText).toContain("No rollback conflicts differ between v1 and v2");
     expect(emptyText).not.toContain("missing revision");
+  });
+});
+
+describe("PolicyEditor rule history trace panel", () => {
+  beforeEach(() => {
+    hookIndex = 0;
+    states.length = 0;
+    setters.length = 0;
+    mockEffectCb = null;
+    fetchMock.mockReset();
+  });
+
+  it("finds a rule across saved versions and keeps the unsaved draft intact", async () => {
+    setupFetch({ history: TRACE_HISTORY });
+
+    renderEditor();
+    mockEffectCb!();
+    await flush();
+    expect(getStatus()).toBe("Policy loaded.");
+
+    // The operator types an unsaved draft into the allowed domains editor.
+    setters[1]("api.example.com\ndraft.example");
+
+    // Search the saved history for the moved rule.
+    const search = findByTestId(renderEditor(), "rule-history-search");
+    expect(search).toBeDefined();
+    (search!.props!.onChange as (event: { target: { value: string } }) => void)({
+      target: { value: "api.example" },
+    });
+    expect(states[RULE_QUERY_INDEX]).toBe("api.example");
+
+    const tree = renderEditor();
+    expect(treeText(tree)).toContain("api.example.com");
+    expect(findByTestId(tree, "rule-history-gaps")).toBeUndefined();
+
+    // Inspect the rule and one of its version links.
+    click(findByTestId(tree, "rule-history-result-toggle"));
+    expect(states[INSPECTED_RULE_INDEX]).toBe("domain:api.example.com");
+    expect(treeText(renderEditor())).toContain("moved from the allowed list to the blocked list");
+
+    const versionLink = findByTestId(renderEditor(), "rule-history-version-link");
+    expect(versionLink).toBeDefined();
+    click(versionLink);
+    expect(states[INSPECTED_VERSION_INDEX]).toBe(1);
+    expect(treeText(findByTestId(renderEditor(), "rule-history-version-state"))).toContain(
+      "v1: allowed list",
+    );
+
+    // The inspection never touched the draft and never saved anything.
+    expect(states[1]).toBe("api.example.com\ndraft.example");
+    expect(policyPostCalls()).toHaveLength(0);
+  });
+
+  it("shows a gap notice when a saved version is missing", async () => {
+    setupFetch({
+      history: [
+        TRACE_HISTORY[0],
+        { ...TRACE_HISTORY[1], version: 3 },
+      ],
+    });
+
+    renderEditor();
+    mockEffectCb!();
+    await flush();
+
+    const gaps = findByTestId(renderEditor(), "rule-history-gaps");
+    expect(gaps).toBeDefined();
+    expect(treeText(gaps)).toContain("Missing between v1 and v3: v2");
   });
 });

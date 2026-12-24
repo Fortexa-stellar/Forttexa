@@ -5,8 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // The suite runs without a DOM, so hook state is kept here and the real editor
 // is re-rendered by calling it, as in policy-editor.test.tsx.
 let hookIndex = 0;
+let refIndex = 0;
 let isOperator = true;
 const states: unknown[] = [];
+const refs: Array<{ current: unknown }> = [];
 const effects: Array<() => void> = [];
 
 vi.mock("react", async () => {
@@ -25,6 +27,11 @@ vi.mock("react", async () => {
     },
     useEffect: (effect: () => void) => {
       effects.push(effect);
+    },
+    useRef: (initial: unknown) => {
+      const index = refIndex++;
+      if (refs.length <= index) refs.push({ current: initial });
+      return refs[index];
     },
     useCallback: (callback: unknown) => callback,
   };
@@ -71,6 +78,7 @@ function find(node: unknown, matches: (props: Props) => boolean): Props | undefi
 
 function render() {
   hookIndex = 0;
+  refIndex = 0;
   effects.length = 0;
   return PolicyEditor({ networkMatches: true, networkFingerprint: "testnet" });
 }
@@ -144,6 +152,7 @@ async function openEditor() {
 
 beforeEach(() => {
   isOperator = true;
+  refs.length = 0;
   states.length = 0;
   fetchMock.mockClear();
   vi.stubGlobal("fetch", fetchMock);
