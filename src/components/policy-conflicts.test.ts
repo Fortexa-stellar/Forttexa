@@ -5,8 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // The suite runs without a DOM, so hook state is kept here and the real editor
 // is re-rendered by calling it, as in policy-editor.test.tsx.
 let hookIndex = 0;
+let refIndex = 0;
 let isOperator = true;
 const states: unknown[] = [];
+const refs: Array<{ current: unknown }> = [];
 const effects: Array<() => void> = [];
 
 vi.mock("react", async () => {
@@ -27,6 +29,11 @@ vi.mock("react", async () => {
       effects.push(effect);
     },
     useCallback: (callback: unknown) => callback,
+    useRef: (initialValue: unknown) => {
+      const index = refIndex++;
+      if (refs.length <= index) refs.push({ current: initialValue });
+      return refs[index];
+    },
   };
 });
 
@@ -71,6 +78,7 @@ function find(node: unknown, matches: (props: Props) => boolean): Props | undefi
 
 function render() {
   hookIndex = 0;
+  refIndex = 0;
   effects.length = 0;
   return PolicyEditor({ networkMatches: true, networkFingerprint: "testnet" });
 }
@@ -243,7 +251,13 @@ describe("policy conflicts in the editor", () => {
 
     press(byTestId("validate-draft-button"));
     await settle();
-    expect(JSON.parse(requests("POST")[0][1]!.body as string)).toEqual({ policy: POLICY });
+    expect(JSON.parse(requests("POST")[0][1]!.body as string)).toEqual({
+      policy: {
+        ...POLICY,
+        perTxCapStroops: "1000000000",
+        dailyCapStroops: "2000000000",
+      },
+    });
   });
 
   it("lets a viewer inspect conflicts without editing them", async () => {

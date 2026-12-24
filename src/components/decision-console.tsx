@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 
 import { AllowanceEstimatePanel } from "@/components/allowance-estimate-panel";
+import { BatchPreflightPanel } from "@/components/batch-preflight-panel";
 import { DecisionBadge } from "@/components/decision-badge";
 import { DecisionResultView, type EngineDecisionResult } from "@/components/decision-result-view";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -22,13 +23,8 @@ import { Input } from "@/components/ui/input";
 import { Stepper } from "@/components/ui/stepper";
 import { signFreighterXdr, type FreighterSignErrorCode } from "@/lib/auth/freighter";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
-import {
-  createActiveQuoteBuild,
-  formatRemainingQuoteTime,
-  isQuoteExpired,
-  remainingQuoteMs,
-  type ActiveQuoteBuild,
-} from "@/lib/stellar/quote-expiry";
+import { PLAN_ERRORS } from "@/lib/ai/plan-errors";
+import type { PlanReviewSummary } from "@/lib/ai/plan-filter";
 import { demoScenarios } from "@/lib/scenarios/seed";
 import type { AgentAction } from "@/lib/types/domain";
 import { cn } from "@/lib/utils/cn";
@@ -85,7 +81,12 @@ type BuildPaymentResponse = {
   buildAuthorization?: string;
 };
 
-type AgentPlanResponse = { ok?: boolean; error?: string; action?: AgentAction };
+type AgentPlanResponse = {
+  ok?: boolean;
+  error?: string;
+  action?: AgentAction;
+  summary?: PlanReviewSummary;
+};
 
 type ToastItem = { id: string; kind: "success" | "error"; text: string };
 
@@ -96,8 +97,84 @@ const WIZARD_STEPS = [
   { id: 4, label: "Execute" },
 ];
 
+function PlanReviewSummaryView({
+  summary,
+  selectedItemId,
+  onSelect,
+}: {
+  summary: PlanReviewSummary;
+  selectedItemId: string | null;
+  onSelect: (itemId: string) => void;
+}) {
+  const groups = [
+    {
+      label: "Allowed",
+      items: summary.items.filter((item) => item.outcomeCode === "allowed"),
+    },
+    {
+      label: "Dropped",
+      items: summary.items.filter(
+        (item) => item.outcomeCode === PLAN_ERRORS.ENGINE_DENIED,
+      ),
+    },
+  ];
+
+  return (
+    <div className="space-y-2 rounded-xl border border-[hsl(var(--border))] p-3">
+      <p className="text-xs text-[hsl(var(--muted-foreground))]">
+        Allowed payment total: {summary.allowedPaymentTotalXLM} XLM (
+        {summary.allowedPaymentTotalStroops} stroops)
+      </p>
+      {groups.map((group) => (
+        <details key={group.label}>
+          <summary className="cursor-pointer text-sm font-medium">
+            {group.label} ({group.items.length})
+          </summary>
+          <div className="mt-2 space-y-2">
+            {group.items.map((item) => {
+              const content = (
+                <>
+                  <span className="font-medium">{item.name}</span>
+                  <span className="block text-xs text-[hsl(var(--muted-foreground))]">
+                    {item.outcomeCode} · {item.decision} · {item.amountXLM} XLM · {item.domain}
+                  </span>
+                  {item.tool ? (
+                    <span className="block text-xs text-[hsl(var(--muted-foreground))]">
+                      Tool: {item.tool}
+                    </span>
+                  ) : null}
+                </>
+              );
+
+              return group.label === "Allowed" ? (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => onSelect(item.id)}
+                  className={cn(
+                    "w-full rounded-lg border p-2 text-left text-sm",
+                    selectedItemId === item.id
+                      ? "border-[hsl(var(--accent)/0.4)] bg-[hsl(var(--accent)/0.06)]"
+                      : "border-[hsl(var(--border))]",
+                  )}
+                >
+                  {content}
+                </button>
+              ) : (
+                <div key={item.id} className="rounded-lg border border-[hsl(var(--border))] p-2 text-sm">
+                  {content}
+                </div>
+              );
+            })}
+          </div>
+        </details>
+      ))}
+    </div>
+  );
+}
+
 export function DecisionConsole() {
-  const { isOperator, loading: sessionLoading } = useAuthSession();
+  const { isOperator, loading: sessionLoading, userId } = useAuthSession();
   const [step, setStep] = useState(1);
   const [intentMode, setIntentMode] = useState<"scenario" | "ai">("scenario");
   const [selectedScenarioId, setSelectedScenarioId] = useState(demoScenarios[0]?.id ?? "");
@@ -105,21 +182,20 @@ export function DecisionConsole() {
   const [executeAmount, setExecuteAmount] = useState("");
   const [decisionData, setDecisionData] = useState<DecisionApiResponse | null>(null);
   const [authorizedAuditEntryId, setAuthorizedAuditEntryId] = useState<string | null>(null);
-  const [activeBuild, setActiveBuild] = useState<ActiveQuoteBuild | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [paymentBuildAuthorization, setPaymentBuildAuthorization] = useState<string | null>(null);
+  const [paymentQuoteExpiresAt, setPaymentQuoteExpiresAt] = useState<string | null>(null);
   const [lastTxExplorerUrl, setLastTxExplorerUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [unsignedXdr, setUnsignedXdr] = useState("");
   const [signedXdrInput, setSignedXdrInput] = useState("");
-  const activeBuildRef = useRef<ActiveQuoteBuild | null>(null);
-  const buildGenerationRef = useRef(0);
-  const unsignedXdr = activeBuild?.xdr ?? "";
-  const sourcePublicKey = activeBuild?.sourcePublicKey ?? "";
-  const quoteExpired = activeBuild ? isQuoteExpired(activeBuild.expiresAtMs, nowMs) : false;
-  const quoteRemainingMs = activeBuild ? remainingQuoteMs(activeBuild.expiresAtMs, nowMs) : 0;
+  const [sourcePublicKey, setSourcePublicKey] = useState("");
+  const [networkPassphrase, setNetworkPassphrase] = useState("TESTNET");
   const [agentGoal, setAgentGoal] = useState("Find safe market data provider and pay for premium query results.");
   const [agentContext, setAgentContext] = useState("Need reliable source with low risk and clear policy-compliant endpoint.");
   const [generatedAction, setGeneratedAction] = useState<AgentAction | null>(null);
+  const [planSummary, setPlanSummary] = useState<PlanReviewSummary | null>(null);
+  const [selectedPlanItemId, setSelectedPlanItemId] = useState<string | null>(null);
   const [generatingAction, setGeneratingAction] = useState(false);
   const [preparingXdr, setPreparingXdr] = useState(false);
   const [signing, setSigning] = useState(false);
@@ -127,9 +203,7 @@ export function DecisionConsole() {
   // React re-renders with `signing` still cannot open a competing wallet prompt.
   const signingRef = useRef(false);
   const evaluationInFlight = useRef(false);
-  // Single-submission invariants for a built quote.
-  const submittingRef = useRef(false);
-  const submittedBuildIdsRef = useRef<Set<number>>(new Set());
+  const accountRef = useRef(userId ?? null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [signError, setSignError] = useState<{ code: FreighterSignErrorCode; message: string } | null>(null);
 
@@ -164,28 +238,30 @@ export function DecisionConsole() {
   }, [step, evaluatedAmount, executeAmount]);
 
   useEffect(() => {
-    if (!activeBuild || quoteExpired) return;
-    const timer = setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [activeBuild, quoteExpired]);
+    const nextAccount = userId ?? null;
+    if (accountRef.current === nextAccount) return;
 
-  useEffect(() => {
-    if (!activeBuild || !quoteExpired) return;
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- drop a signature once its quote expires
+    accountRef.current = nextAccount;
+    setDecisionData(null);
+    setAuthorizedAuditEntryId(null);
+    setPaymentBuildAuthorization(null);
+    setPaymentQuoteExpiresAt(null);
+    setUnsignedXdr("");
     setSignedXdrInput("");
-  }, [activeBuild, quoteExpired]);
+    setSourcePublicKey("");
+    setSignError(null);
+    setSubmitErrorDetails(null);
+    setLastTxExplorerUrl(null);
+    setStep(1);
+    setMessage(null);
+  }, [userId]);
 
   function resetPreparedXdr() {
-    buildGenerationRef.current += 1;
-    activeBuildRef.current = null;
-    setActiveBuild(null);
-    submittingRef.current = false;
+    setPaymentBuildAuthorization(null);
+    setPaymentQuoteExpiresAt(null);
+    setUnsignedXdr("");
     setSignedXdrInput("");
-    setMessage(null);
-    setPreparingXdr(false);
-    setLoading(false);
+    setSourcePublicKey("");
     setSignError(null);
     setSubmitErrorDetails(null);
   }
@@ -299,6 +375,7 @@ export function DecisionConsole() {
     if (!ensureOperator()) return;
     setGeneratingAction(true);
     setMessage(null);
+    setSelectedPlanItemId(null);
 
     try {
       const response = await fetch("/api/agent/plan", {
@@ -312,14 +389,17 @@ export function DecisionConsole() {
       });
 
       const payload = (await response.json()) as AgentPlanResponse;
+      setPlanSummary(payload.summary ?? null);
       if (!response.ok || payload.error || !payload.action) {
         const err = payload.error ?? "AI action generation failed.";
+        setGeneratedAction(null);
         setMessage(err);
         pushToast("error", err);
         return;
       }
 
       setGeneratedAction(payload.action);
+      setSelectedPlanItemId(payload.action.id);
       pushToast("success", "Action generated.");
     } catch (error) {
       const err = error instanceof Error ? error.message : "AI planning failed.";
@@ -352,14 +432,12 @@ export function DecisionConsole() {
       return;
     }
 
+    setPreparingXdr(true);
     setMessage(null);
     resetPreparedXdr();
-    const generation = buildGenerationRef.current;
-    setPreparingXdr(true);
 
     try {
       const balanceResponse = await fetch("/api/stellar/balance");
-      if (generation !== buildGenerationRef.current) return;
       const balancePayload = (await balanceResponse.json()) as BalanceApiResponse;
 
       if (!balanceResponse.ok || balancePayload.error) {
@@ -384,7 +462,6 @@ export function DecisionConsole() {
           network: "testnet",
         }),
       });
-      if (generation !== buildGenerationRef.current) return;
 
       const buildPayload = (await buildResponse.json()) as BuildPaymentResponse;
       if (!buildResponse.ok || buildPayload.error || !buildPayload.xdr ||
@@ -394,77 +471,40 @@ export function DecisionConsole() {
         return;
       }
 
-      const nextBuild = createActiveQuoteBuild({
-        id: generation,
-        decisionId: buildPayload.decisionId,
-        xdr: buildPayload.xdr,
-        sourcePublicKey: buildPayload.sourcePublicKey ?? balancePayload.publicKey ?? "",
-        networkPassphrase: buildPayload.networkPassphrase ?? "TESTNET",
-        quoteExpiresAt: buildPayload.quoteExpiresAt,
-        buildAuthorization: buildPayload.buildAuthorization,
-        destination: normalizedDestination,
-        amountXLM: amount.toFixed(7),
-      });
-      if (!nextBuild) {
-        setMessage("Build response did not include a valid quote expiry.");
-        return;
-      }
-      if (generation !== buildGenerationRef.current) return;
-
-      activeBuildRef.current = nextBuild;
-      setActiveBuild(nextBuild);
-      setNowMs(Date.now());
+      setUnsignedXdr(buildPayload.xdr);
+      setPaymentBuildAuthorization(buildPayload.buildAuthorization);
+      setPaymentQuoteExpiresAt(buildPayload.quoteExpiresAt);
       setSignedXdrInput(buildPayload.xdr);
+      setSourcePublicKey(buildPayload.sourcePublicKey ?? balancePayload.publicKey ?? "");
+      setNetworkPassphrase(buildPayload.networkPassphrase ?? "TESTNET");
       setMessage(
         `XDR prepared: ${amount} XLM → ${truncateMiddle(normalizedDestination, 8, 8)}. Click Sign & submit.`
       );
       pushToast("success", `${amount} XLM payment ready to sign.`);
     } catch (error) {
-      if (generation === buildGenerationRef.current) {
-        setMessage(error instanceof Error ? error.message : "Payment preparation failed.");
-      }
+      setMessage(error instanceof Error ? error.message : "Payment preparation failed.");
     } finally {
-      if (generation === buildGenerationRef.current) {
-        setPreparingXdr(false);
-      }
+      setPreparingXdr(false);
     }
   }
 
   async function signWithFreighter() {
-    if (!activeBuildRef.current && activeBuild) {
-      activeBuildRef.current = activeBuild;
-    }
-    const build = activeBuildRef.current;
-    if (!ensureOperator() || !build) return;
-
-    const startedAtMs = Date.now();
-    if (isQuoteExpired(build.expiresAtMs, startedAtMs)) {
-      setNowMs(startedAtMs);
-      setSignedXdrInput("");
-      setMessage("Payment quote expired. Rebuild the payment before signing.");
-      return;
-    }
-
+    if (!ensureOperator() || !unsignedXdr) return;
+    // A signing request is already waiting on the wallet: reusing the open
+    // prompt instead of stacking a second one behind it.
     if (signingRef.current) return;
     signingRef.current = true;
-
-    const generation = buildGenerationRef.current;
-    setLoading(true);
     setSigning(true);
+    setLoading(true);
     setMessage(null);
     setSignError(null);
     setSubmitErrorDetails(null);
     try {
       const result = await signFreighterXdr({
-        unsignedXdr: build.xdr,
-        expectedNetworkPassphrase: build.networkPassphrase,
-        sourcePublicKey: build.sourcePublicKey || undefined,
+        unsignedXdr,
+        expectedNetworkPassphrase: networkPassphrase,
+        sourcePublicKey: sourcePublicKey || undefined,
       });
-
-      if (generation !== buildGenerationRef.current || activeBuildRef.current?.id !== build.id) {
-        // A newer build or a form edit superseded this signing request.
-        return;
-      }
 
       if (!result.ok) {
         setSignError({ code: result.code, message: result.message });
@@ -472,70 +512,30 @@ export function DecisionConsole() {
         return;
       }
 
-      // Recheck freshness after Freighter returns, before any submission.
-      const returnedAtMs = Date.now();
-      if (isQuoteExpired(build.expiresAtMs, returnedAtMs)) {
-        setNowMs(returnedAtMs);
-        setSignedXdrInput("");
-        setMessage("Payment quote expired while signing. Rebuild the payment and sign again.");
-        pushToast("error", "Payment quote expired while signing.");
-        return;
-      }
-
       setSignedXdrInput(result.signedXdr);
-      await submitSignedXdr(result.signedXdr, build.id);
+      await submitSignedXdr(result.signedXdr);
     } finally {
+      // Restores the action after success, failure, or wallet cancellation.
       signingRef.current = false;
-      if (generation === buildGenerationRef.current) {
-        setLoading(false);
-        setSigning(false);
-      }
+      setSigning(false);
+      setLoading(false);
     }
   }
 
-  async function submitSignedXdr(signedXdrArg?: string, expectedBuildId?: number) {
+  async function submitSignedXdr(signedXdrArg?: string) {
     if (!ensureOperator()) return;
-    if (!activeBuildRef.current && activeBuild) {
-      activeBuildRef.current = activeBuild;
-    }
-    const build = activeBuildRef.current;
-    if (!build) {
+    if (!authorizedAuditEntryId || !paymentQuoteExpiresAt || !paymentBuildAuthorization) {
       setMessage("Build a payment from a current decision before submitting.");
-      return;
-    }
-    if (expectedBuildId !== undefined && build.id !== expectedBuildId) {
-      // Stale attempt for a superseded build: discard.
-      return;
-    }
-    // Idempotency: a rebuilt quote (same build) submits at most once.
-    if (submittedBuildIdsRef.current.has(build.id)) {
-      return;
-    }
-    // In-flight lock: discard concurrent / retry attempts while one is running.
-    if (submittingRef.current) {
       return;
     }
     const signedXdr = (signedXdrArg ?? signedXdrInput).trim();
     if (!signedXdr) return;
 
-    if (build.xdr.trim() && signedXdr === build.xdr.trim()) {
+    if (unsignedXdr && signedXdr === unsignedXdr.trim()) {
       await signWithFreighter();
       return;
     }
 
-    // Recheck freshness before a manual signature is submitted.
-    const startedAtMs = Date.now();
-    if (isQuoteExpired(build.expiresAtMs, startedAtMs)) {
-      setNowMs(startedAtMs);
-      setSignedXdrInput("");
-      setMessage("Payment quote expired. Rebuild the payment before submitting.");
-      return;
-    }
-
-    // Acquire the in-flight lock before any await.
-    submittingRef.current = true;
-
-    const generation = buildGenerationRef.current;
     setLoading(true);
     setSubmitErrorDetails(null);
     try {
@@ -544,16 +544,11 @@ export function DecisionConsole() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           signedXdr,
-          decisionId: build.decisionId,
-          quoteExpiresAt: build.quoteExpiresAt,
-          buildAuthorization: build.buildAuthorization,
+          decisionId: authorizedAuditEntryId,
+          quoteExpiresAt: paymentQuoteExpiresAt,
+          buildAuthorization: paymentBuildAuthorization,
         }),
       });
-
-      if (generation !== buildGenerationRef.current || activeBuildRef.current?.id !== build.id) {
-        // Discard a response from a superseded build.
-        return;
-      }
 
       const submitPayload = (await submitResponse.json()) as {
         error?: string;
@@ -580,19 +575,13 @@ export function DecisionConsole() {
       }
 
       const explorerUrl = submitPayload.explorerUrl ?? getExplorerUrl(submitPayload.payment.hash);
-      submittedBuildIdsRef.current.add(build.id);
       setLastTxExplorerUrl(explorerUrl);
       setMessage(`Payment submitted: ${explorerUrl}`);
       pushToast("success", "Transaction submitted.");
     } catch (error) {
-      if (generation === buildGenerationRef.current) {
-        setMessage(error instanceof Error ? error.message : "Submit failed.");
-      }
+      setMessage(error instanceof Error ? error.message : "Submit failed.");
     } finally {
-      submittingRef.current = false;
-      if (generation === buildGenerationRef.current) {
-        setLoading(false);
-      }
+      setLoading(false);
     }
   }
 
@@ -630,6 +619,7 @@ export function DecisionConsole() {
       {step <= 2 && !decisionData && activeAction ? (
         <AllowanceEstimatePanel amount={String(activeAction.amountXLM)} />
       ) : null}
+      <BatchPreflightPanel disabled={sessionLoading || !isOperator} />
 
       {/* Step 1: Intent */}
       {step === 1 ? (
@@ -701,6 +691,13 @@ export function DecisionConsole() {
                       {generatedAction.amountXLM} XLM → {generatedAction.domain}
                     </p>
                   </div>
+                ) : null}
+                {planSummary ? (
+                  <PlanReviewSummaryView
+                    summary={planSummary}
+                    selectedItemId={selectedPlanItemId}
+                    onSelect={setSelectedPlanItemId}
+                  />
                 ) : null}
               </div>
             )}
@@ -864,30 +861,13 @@ export function DecisionConsole() {
               </div>
             </div>
 
-            {activeBuild ? (
-              <Alert
-                className={
-                  quoteExpired
-                    ? "border-rose-500/30 bg-rose-500/10"
-                    : "border-emerald-500/25 bg-emerald-500/8"
-                }
-              >
-                <AlertTitle>{quoteExpired ? "Quote expired" : "XDR prepared"}</AlertTitle>
+            {unsignedXdr ? (
+              <Alert className="border-emerald-500/25 bg-emerald-500/8">
+                <AlertTitle>XDR prepared</AlertTitle>
                 <AlertDescription>
-                  {quoteExpired ? (
-                    <span data-testid="quote-countdown" role="alert">
-                      Payment quote expired. Rebuild with the current form values before signing.
-                    </span>
-                  ) : (
-                    <>
-                      <span data-testid="quote-countdown">
-                        Quote expires in {formatRemainingQuoteTime(quoteRemainingMs)}.
-                      </span>{" "}
-                      {sendAmount} XLM will be sent to{" "}
-                      <span className="font-mono">{truncateMiddle(destinationPreview, 10, 10)}</span>. Use{" "}
-                      <strong>Sign & submit</strong> to open Freighter.
-                    </>
-                  )}
+                  {sendAmount} XLM will be sent to{" "}
+                  <span className="font-mono">{truncateMiddle(destinationPreview, 10, 10)}</span>. Use{" "}
+                  <strong>Sign & submit</strong> to open Freighter.
                 </AlertDescription>
               </Alert>
             ) : null}
@@ -901,7 +881,7 @@ export function DecisionConsole() {
                 <AlertDescription className="space-y-2 text-rose-100/90">
                   <p>{signError.message}</p>
                   <p className="text-xs text-rose-100/70">{SIGN_ERROR_HINTS[signError.code]}</p>
-                  {unsignedXdr && !quoteExpired ? (
+                  {unsignedXdr ? (
                     <p className="text-xs text-rose-100/60">
                       Prepared XDR is preserved — retry without rebuilding.
                     </p>
@@ -920,31 +900,15 @@ export function DecisionConsole() {
                 {preparingXdr ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : null}
                 {preparingXdr ? "Preparing XDR..." : "Prepare XDR"}
               </Button>
-              {activeBuild && quoteExpired ? (
-                <Button
-                  variant="outline"
-                  data-testid="rebuild-payment"
-                  onClick={prepareStellarPaymentXdr}
-                  disabled={writeDisabled || !decisionData || !destinationPreview || !executeAmount}
-                  className="w-full gap-2 sm:w-auto"
-                >
-                  <RefreshCcw aria-hidden="true" className="h-4 w-4" />
-                  Rebuild payment
-                </Button>
-              ) : null}
               {signError && unsignedXdr ? (
-                <Button
-                  onClick={signWithFreighter}
-                  disabled={writeDisabled || quoteExpired}
-                  className="w-full gap-2 sm:w-auto"
-                >
-                  {loading ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : <RefreshCcw aria-hidden="true" className="h-4 w-4" />}
-                  Retry sign
+                <Button onClick={signWithFreighter} disabled={writeDisabled} className="w-full gap-2 sm:w-auto">
+                  {signing || loading ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : <RefreshCcw aria-hidden="true" className="h-4 w-4" />}
+                  {signing ? "Waiting for Freighter..." : "Retry sign"}
                 </Button>
               ) : (
                 <Button
                   onClick={() => (signedXdrInput.trim() && signedXdrInput.trim() !== unsignedXdr.trim() ? submitSignedXdr() : signWithFreighter())}
-                  disabled={writeDisabled || quoteExpired || (!signedXdrInput.trim() && !unsignedXdr)}
+                  disabled={writeDisabled || (!signedXdrInput.trim() && !unsignedXdr)}
                   className="w-full gap-2 sm:w-auto"
                 >
                   {signing || loading ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : null}

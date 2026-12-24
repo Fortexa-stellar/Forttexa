@@ -7,18 +7,46 @@ import { Check, Copy, RefreshCw, Wallet } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { resolveWalletCardState, type WalletCardState } from "@/lib/auth/session-wallet";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
-import { useWalletReconciliation } from "@/lib/auth/use-wallet-reconciliation";
+import {
+  HorizonErrorCategory,
+  classifyHorizonError,
+  getHorizonRecoveryPlan,
+  retryHorizonRead,
+  type HorizonRecoveryPlan,
+} from "@/lib/utils/horizonErrors";
 import { truncateMiddle } from "@/lib/utils/format";
 import { cn } from "@/lib/utils/cn";
 
-const STATUS_MESSAGES: Record<WalletCardState["status"], string> = {
-  signed_out: "Signed out. Sign in with Freighter to bind your session wallet.",
-  unbound: "No wallet is bound to this session. Sign in with Freighter to enable wallet actions.",
-  not_connected: "Connect Freighter with your session wallet to enable wallet actions.",
-  mismatch:
-    "The connected Freighter account is not the wallet bound to this session. Pay and policy actions are disabled.",
-  match: "Connected account matches the session wallet.",
+type WalletData = {
+  configured: boolean;
+  userId?: string;
+  source?: "external";
+  provider?: string;
+  publicKey?: string;
+  balance?: string;
+  message?: string;
+  error?: string;
+  errorCategory?: HorizonErrorCategory;
+  retryAfterSeconds?: number;
+  retryable?: boolean;
+  network?: string;
 };
+
+type WalletBalanceError = Error & {
+  horizonCategory?: HorizonErrorCategory;
+  retryAfterSeconds?: number;
+};
+
+/** Read the account currently selected in Freighter without prompting for access. */
+async function readConnectedAccount(): Promise<string | null> {
+  try {
+    const { getAddress } = await import("@stellar/freighter-api");
+    const result = await getAddress();
+    return result.address ? result.address : null;
+  } catch {
+    return null;
+  }
+}
 
 export type CopyState = "idle" | "copied" | "failed";
 
@@ -44,6 +72,32 @@ export async function copyTextToClipboard(
 
 export const COPY_FAILED_MESSAGE =
   "Couldn't copy to the clipboard. Select the full address below and copy it manually.";
+
+/** Map a thrown wallet balance error to a normalized Horizon category. */
+export function walletBalanceErrorCategory(error: unknown): HorizonErrorCategory {
+  const tagged = error as { horizonCategory?: HorizonErrorCategory } | null;
+  if (tagged?.horizonCategory) return tagged.horizonCategory;
+  return classifyHorizonError(error);
+}
+
+/** Read the balance endpoint once, tagging failures with their recovery category. */
+async function fetchWalletBalance(signal?: AbortSignal): Promise<WalletData> {
+  const response = await fetch("/api/stellar/balance", { cache: "no-store", signal });
+  const payload = (await response.json().catch(() => ({}))) as WalletData;
+  if (!response.ok || payload.error) {
+    const fallbackMessage = payload.error ?? `Balance request failed (${response.status}).`;
+    const category =
+      payload.errorCategory ??
+      classifyHorizonError(
+        Object.assign(new Error(fallbackMessage), { status: response.status }),
+      );
+    const error = new Error(fallbackMessage) as WalletBalanceError;
+    error.horizonCategory = category;
+    error.retryAfterSeconds = payload.retryAfterSeconds;
+    throw error;
+  }
+  return payload;
+}
 
 export function PublicKeyField({
   publicKey,
@@ -122,6 +176,14 @@ export function PublicKeyField({
   );
 }
 
+const STATUS_MESSAGES: Record<WalletCardState["status"], string> = {
+  signed_out: "Signed out. Sign in with Freighter to bind your session wallet.",
+  unbound: "No wallet is bound to this session. Sign in with Freighter to enable wallet actions.",
+  not_connected: "Connect Freighter with your session wallet to enable wallet actions.",
+  mismatch:
+    "The connected Freighter account is not the wallet bound to this session. Pay and policy actions are disabled.",
+  match: "Connected account matches the session wallet.",
+};
 
 export function WalletActionsPanel({
   state,
@@ -129,14 +191,12 @@ export function WalletActionsPanel({
   onPay,
   onEditPolicy,
   onRevoke,
-  onSignIn,
 }: {
   state: WalletCardState;
   revoking?: boolean;
   onPay?: () => void;
   onEditPolicy?: () => void;
   onRevoke?: () => void;
-  onSignIn?: () => void;
 }) {
   const tone =
     state.status === "mismatch"
@@ -150,9 +210,8 @@ export function WalletActionsPanel({
       <p role={state.status === "mismatch" ? "alert" : undefined} className={cn("rounded-xl border px-4 py-3 text-sm", tone)}>
         {STATUS_MESSAGES[state.status]}
         {state.status === "mismatch" && state.connectedAccount && state.sessionWallet ? (
-          <span className="mt-1 block font-mono text-xs" data-testid="wallet-account-mismatch">
-            Linked wallet {truncateMiddle(state.sessionWallet, 6, 6)} · Detected account{" "}
-            {truncateMiddle(state.connectedAccount, 6, 6)}
+          <span className="mt-1 block font-mono text-xs">
+            Connected {truncateMiddle(state.connectedAccount, 6, 6)} · Session {truncateMiddle(state.sessionWallet, 6, 6)}
           </span>
         ) : null}
       </p>
@@ -163,11 +222,6 @@ export function WalletActionsPanel({
         <Button size="sm" variant="outline" data-action="policy" onClick={onEditPolicy} disabled={!state.canEditPolicy}>
           Edit policy
         </Button>
-        {state.status === "mismatch" && onSignIn ? (
-          <Button size="sm" variant="outline" data-action="sign-in" onClick={onSignIn}>
-            Return to sign in
-          </Button>
-        ) : null}
         {state.status !== "signed_out" ? (
           <Button size="sm" variant="danger" data-action="revoke" onClick={onRevoke} disabled={revoking}>
             {revoking ? "Revoking…" : "Revoke wallet"}
@@ -176,6 +230,27 @@ export function WalletActionsPanel({
       </div>
     </div>
   );
+}
+
+type LastObservation = {
+  data: WalletData;
+  observedAt: string;
+};
+
+type CurrentError = {
+  category: HorizonErrorCategory;
+  plan: HorizonRecoveryPlan;
+  message: string;
+};
+
+function errorRetryAfterSeconds(error: unknown): number | undefined {
+  const value = (error as { retryAfterSeconds?: number } | null)?.retryAfterSeconds;
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function errorMessage(error: unknown, category: HorizonErrorCategory): string {
+  if (error instanceof Error && error.message) return error.message;
+  return getHorizonRecoveryPlan(category).title;
 }
 
 export function WalletStatusCard({
@@ -188,32 +263,107 @@ export function WalletStatusCard({
 }) {
   const router = useRouter();
   const session = useAuthSession();
+  const [detectedAccount, setDetectedAccount] = useState<string | null>(null);
   const [revoked, setRevoked] = useState(false);
   const [revoking, setRevoking] = useState(false);
+  const [walletData, setData] = useState<WalletData | null>(null);
+  const [savedObservation, setLastObservation] = useState<LastObservation | null>(null);
+
+  function matchesSession(value: WalletData): boolean {
+    return !revoked && !session.loading && session.authenticated &&
+      Boolean(session.userId) && value.userId === session.userId &&
+      (!session.wallet || !value.publicKey || value.publicKey === session.wallet);
+  }
+
+  const data = walletData && matchesSession(walletData) ? walletData : null;
+  const lastObservation = savedObservation && matchesSession(savedObservation.data) &&
+    savedObservation.data.publicKey && savedObservation.data.publicKey === data?.publicKey
+    ? savedObservation : null;
+  const [currentError, setCurrentError] = useState<CurrentError | null>(null);
+  const [loading, setLoading] = useState(false);
   const [copyState, setCopyState] = useState<CopyState>("idle");
   const copyResetTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryAbortRef = useRef<AbortController | null>(null);
 
-  const reconciliation = useWalletReconciliation({
-    linkedAccount: session.wallet,
-    detectedAccount: connectedAccountOverride,
-  });
-  const data = reconciliation.balance?.data ?? null;
-  const loading = reconciliation.loading;
+  const recordFailure = (error: unknown, category: HorizonErrorCategory) => {
+    const plan = getHorizonRecoveryPlan(category, {
+      retryAfterSeconds: errorRetryAfterSeconds(error),
+    });
+    setCurrentError({
+      category,
+      plan,
+      message: errorMessage(error, category),
+    });
+  };
+
+  const recordSuccess = (payload: WalletData) => {
+    setData(payload);
+    setLastObservation({ data: payload, observedAt: new Date().toISOString() });
+    setCurrentError(null);
+  };
 
   useEffect(() => {
+    let isActive = true;
+    retryAbortRef.current?.abort();
+    const controller = new AbortController();
+    retryAbortRef.current = controller;
+
+    const loadWallet = async () => {
+      setLoading(true);
+      setCurrentError(null);
+      const result = await retryHorizonRead({
+        signal: controller.signal,
+        attempt: (_attempt, signal) => fetchWalletBalance(signal),
+        classifyError: walletBalanceErrorCategory,
+      });
+      if (!isActive || controller.signal.aborted) return;
+      if (result.ok) {
+        recordSuccess(result.value);
+      } else if (!result.cancelled) {
+        recordFailure(result.error, result.category);
+      }
+      if (isActive) setLoading(false);
+    };
+
+    void loadWallet();
+
+    if (connectedAccountOverride === undefined) {
+      void readConnectedAccount().then((account) => {
+        if (isActive) setDetectedAccount(account);
+      });
+    }
+
     return () => {
+      isActive = false;
+      controller.abort();
+      retryAbortRef.current?.abort();
       if (copyResetTimeout.current) {
         clearTimeout(copyResetTimeout.current);
       }
     };
-  }, []);
+    // Account or session wallet changes cancel the in-flight read and its retries.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- handlers close over stable setters only
+  }, [connectedAccountOverride, session.wallet, session.userId]);
+
+  // Recover automatically when the browser comes back online after an offline error.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleOnline = () => {
+      if (currentError?.category === HorizonErrorCategory.OFFLINE) {
+        void handleRefresh();
+      }
+    };
+    window.addEventListener("online", handleOnline);
+    return () => window.removeEventListener("online", handleOnline);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- refresh closes over the current error state
+  }, [currentError]);
 
   const walletState = resolveWalletCardState({
     authenticated: session.authenticated,
     revoked,
     role: session.role,
     sessionWallet: session.wallet,
-    connectedAccount: reconciliation.detectedAccount,
+    connectedAccount: connectedAccountOverride === undefined ? detectedAccount : connectedAccountOverride,
   });
 
   async function handleRevoke() {
@@ -221,15 +371,39 @@ export function WalletStatusCard({
     try {
       const response = await fetch("/api/auth/wallet/revoke", { method: "DELETE" });
       if (response.ok) {
+        retryAbortRef.current?.abort();
+        setLoading(false);
         setRevoked(true);
+        setData(null);
+        setLastObservation(null);
+        setCurrentError(null);
+        setDetectedAccount(null);
       }
     } finally {
       setRevoking(false);
     }
   }
 
-  function handleRefresh() {
-    void reconciliation.refresh();
+  async function handleRefresh() {
+    retryAbortRef.current?.abort();
+    const controller = new AbortController();
+    retryAbortRef.current = controller;
+    setLoading(true);
+    try {
+      const result = await retryHorizonRead({
+        signal: controller.signal,
+        attempt: (_attempt, signal) => fetchWalletBalance(signal),
+        classifyError: walletBalanceErrorCategory,
+      });
+      if (controller.signal.aborted) return;
+      if (result.ok) {
+        recordSuccess(result.value);
+      } else if (!result.cancelled) {
+        recordFailure(result.error, result.category);
+      }
+    } finally {
+      if (!controller.signal.aborted) setLoading(false);
+    }
   }
 
   async function copyPublicKey() {
@@ -246,43 +420,92 @@ export function WalletStatusCard({
       copyResetTimeout.current = setTimeout(() => setCopyState("idle"), 2000);
     }
   }
+
+  const errorBanner = currentError ? (
+    <div
+      role="alert"
+      data-testid="wallet-refresh-error"
+      data-error-category={currentError.category}
+      data-recovery-action={currentError.plan.action}
+      className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-100"
+    >
+      <p className="font-medium">{currentError.plan.title}</p>
+      <p className="mt-1 text-xs text-rose-100/90">{currentError.plan.guidance}</p>
+      <p className="mt-1 text-xs text-rose-100/70">{currentError.message}</p>
+      {currentError.plan.retryEligible ? (
+        <div className="mt-2">
+          <Button
+            size="sm"
+            variant="outline"
+            data-testid="wallet-retry-button"
+            onClick={() => void handleRefresh()}
+            disabled={loading}
+          >
+            {currentError.plan.label}
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  ) : null;
+
+  const lastObservationBanner = lastObservation ? (
+    <div
+      data-testid="wallet-last-observation"
+      className="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] px-4 py-3 text-xs"
+    >
+      <p className="text-[hsl(var(--muted-foreground))]">
+        Last successful balance observation
+        {currentError ? " (kept while the current error is unresolved)" : ""}
+      </p>
+      <p className="mt-1 text-sm font-medium">
+        {lastObservation.data.balance ?? "—"} XLM
+      </p>
+      <p className="mt-1 text-[hsl(var(--muted-foreground))]">
+        Observed <time dateTime={lastObservation.observedAt}>{lastObservation.observedAt}</time>
+      </p>
+    </div>
+  ) : null;
+
   if (compact) {
     return (
-      <div className="surface-elevated flex items-center justify-between gap-4 p-5">
-        <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[hsl(var(--accent)/0.1)]">
-            <Wallet className="h-5 w-5 text-[hsl(var(--accent))]" />
+      <div className="space-y-2">
+        <div className="surface-elevated flex items-center justify-between gap-4 p-5">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[hsl(var(--accent)/0.1)]">
+              <Wallet className="h-5 w-5 text-[hsl(var(--accent))]" />
+            </div>
+            <div>
+              <p className="text-xs uppercase tracking-wider text-[hsl(var(--muted-foreground))]">Session wallet</p>
+              {data?.publicKey && walletState.status !== "signed_out" ? (
+                <p className="font-mono text-sm">{truncateMiddle(data.publicKey, 8, 8)}</p>
+              ) : (
+                <p className="text-sm text-[hsl(var(--muted-foreground))]">Not linked</p>
+              )}
+            </div>
           </div>
-          <div>
-            <p className="text-xs uppercase tracking-wider text-[hsl(var(--muted-foreground))]">Session wallet</p>
-            {data?.publicKey && walletState.status !== "signed_out" ? (
-              <p className="font-mono text-sm">{truncateMiddle(data.publicKey, 8, 8)}</p>
-            ) : (
-              <p className="text-sm text-[hsl(var(--muted-foreground))]">Not linked</p>
-            )}
+          <div className="text-right">
+            <p className="text-xs text-[hsl(var(--muted-foreground))]">Balance</p>
+            <p className="text-lg font-semibold">{data?.balance ?? "—"} <span className="text-sm font-normal text-[hsl(var(--muted-foreground))]">XLM</span></p>
           </div>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={handleRefresh}
+            disabled={loading}
+            aria-label={loading ? "Refreshing wallet…" : "Refresh wallet balance"}
+            className="shrink-0"
+          >
+            <RefreshCw aria-hidden="true" className={cn("h-4 w-4", loading && "animate-spin")} />
+          </Button>
         </div>
-        <div className="text-right">
-          <p className="text-xs text-[hsl(var(--muted-foreground))]">Balance</p>
-          <p className="text-lg font-semibold">{data?.balance ?? "—"} <span className="text-sm font-normal text-[hsl(var(--muted-foreground))]">XLM</span></p>
-        </div>
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={handleRefresh}
-          disabled={loading}
-          aria-label={loading ? "Refreshing wallet…" : "Refresh wallet balance"}
-          className="shrink-0"
-        >
-          <RefreshCw aria-hidden="true" className={cn("h-4 w-4", loading && "animate-spin")} />
-        </Button>
+        {errorBanner}
       </div>
     );
   }
 
   return (
-    <div className="surface-elevated p-6">
-      <div className="mb-4 flex items-center justify-between">
+    <div className="surface-elevated space-y-3 p-6">
+      <div className="flex items-center justify-between">
         <div>
           <p className="text-xs uppercase tracking-wider text-[hsl(var(--muted-foreground))]">Wallet layer</p>
           <p className="text-lg font-semibold">Agent wallet</p>
@@ -304,17 +527,14 @@ export function WalletStatusCard({
             <p className="text-xs text-[hsl(var(--muted-foreground))] sm:col-span-2">Network: {data.network}</p>
           ) : null}
         </div>
-      ) : (
+      ) : !errorBanner ? (
         <p className="rounded-xl border border-amber-500/20 bg-amber-500/5 px-4 py-3 text-sm text-amber-200/90">
-          {reconciliation.status === "checking"
-            ? "Checking the connected Freighter account…"
-            : reconciliation.status === "mismatch"
-              ? "The detected Freighter account does not match the linked wallet. Wallet actions are disabled."
-              : reconciliation.status === "unavailable"
-                ? (reconciliation.error ?? "The connected Freighter account is unavailable.")
-                : (data?.error ?? data?.message ?? "No wallet linked. Sign in with Freighter to bind your session wallet.")}
+          {data?.error ?? data?.message ?? "No wallet linked. Sign in with Freighter to bind your session wallet."}
         </p>
-      )}
+      ) : null}
+
+      {errorBanner}
+      {lastObservationBanner}
 
       <WalletActionsPanel
         state={walletState}
@@ -322,7 +542,6 @@ export function WalletStatusCard({
         onPay={() => router.push("/console")}
         onEditPolicy={() => router.push("/settings?tab=policies")}
         onRevoke={() => void handleRevoke()}
-        onSignIn={() => router.push("/login")}
       />
     </div>
   );

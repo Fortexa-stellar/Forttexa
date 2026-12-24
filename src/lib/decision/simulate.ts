@@ -54,6 +54,55 @@ export interface SimulationReport {
   summary: SimulationSummary;
 }
 
+/**
+ * Request state for a policy simulation.
+ *
+ * The submitted draft key is kept separate from the live editor draft. A
+ * response is only applicable when its request id is still current and the
+ * submitted key still matches the live draft.
+ */
+export type SimulationRequestLifecycle =
+  | { status: "idle" }
+  | {
+      status: "pending";
+      requestId: number;
+      submittedDraftKey: string;
+    }
+  | {
+      status: "succeeded";
+      requestId: number;
+      submittedDraftKey: string;
+    }
+  | {
+      status: "failed";
+      requestId: number;
+      submittedDraftKey: string;
+      error: string;
+    };
+
+export function beginSimulationRequest(
+  requestId: number,
+  submittedDraftKey: string,
+): SimulationRequestLifecycle {
+  return {
+    status: "pending",
+    requestId,
+    submittedDraftKey,
+  };
+}
+
+export function isSimulationRequestCurrent(
+  lifecycle: SimulationRequestLifecycle,
+  requestId: number,
+  liveDraftKey: string,
+): boolean {
+  return (
+    lifecycle.status === "pending" &&
+    lifecycle.requestId === requestId &&
+    lifecycle.submittedDraftKey === liveDraftKey
+  );
+}
+
 function emptyDecisionCounts(): Record<DecisionType, number> {
   return { APPROVE: 0, WARN: 0, REQUIRE_APPROVAL: 0, BLOCK: 0 };
 }

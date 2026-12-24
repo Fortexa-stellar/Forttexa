@@ -2,13 +2,14 @@ import { cookies } from "next/headers";
 import Link from "next/link";
 
 import { ActivityTimeline } from "@/components/activity-timeline";
+import { SpendingComparisonTable } from "@/components/spending-comparison";
 import { AUTH_COOKIE_KEY, verifySessionToken } from "@/lib/auth/session";
 import { isSessionRevoked } from "@/lib/auth/session-revocation";
 import {
   ACTION_KINDS, DECISION_TYPES, matchesSummaryCell, parseAuditWindow,
   summarizeDecisions, type DecisionSummaryRow,
 } from "@/lib/audit/decision-summary";
-import { listAuditEntriesInWindow } from "@/lib/storage/audit-store";
+import { getSpendingComparison, listAuditEntriesInWindow } from "@/lib/storage/audit-store";
 import type { AgentAction, DecisionType } from "@/lib/types/domain";
 
 type Params = { from?: string; to?: string; day?: string; kind?: string; decision?: string };
@@ -37,6 +38,7 @@ export default async function ActivityPage({ searchParams }: { searchParams?: Pr
   const session = sessionToken ? verifySessionToken(sessionToken) : null;
   const active = session && !(await isSessionRevoked(session.sid)) ? session : null;
   const entries = active && window ? await listAuditEntriesInWindow(active.userId, window) : [];
+  const comparison = active ? await getSpendingComparison(active.userId) : null;
   const rows = window ? summarizeDecisions(entries, window) : [];
 
   const selectedKind = ACTION_KINDS.find((kind) => kind === params.kind);
@@ -52,6 +54,12 @@ export default async function ActivityPage({ searchParams }: { searchParams?: Pr
   return (
     <main className="container mx-auto p-4">
       <h1 className="mb-6 text-2xl font-bold">Activity</h1>
+      {comparison ? (
+        <section aria-labelledby="spending-comparison-heading" className="mb-8">
+          <h2 id="spending-comparison-heading" className="mb-3 text-xl font-semibold">Spending comparison</h2>
+          <SpendingComparisonTable comparison={comparison} />
+        </section>
+      ) : null}
       <section aria-labelledby="activity-summary-heading" className="mb-8">
         <h2 id="activity-summary-heading" className="mb-3 text-xl font-semibold">Decision summary</h2>
         <form action="/activity" method="get" className="mb-4 flex flex-wrap items-end gap-3">

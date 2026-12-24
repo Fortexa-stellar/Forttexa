@@ -9,6 +9,22 @@
 Fortexa is a **policy-controlled payment firewall for autonomous agent actions on Stellar**.
 It sits between agent intent and economic execution, applies governance/risk checks, and keeps an auditable decision trail.
 
+### Portable settings and scenario fixtures
+
+Preview a settings export in **Settings → Policies**. A reproducible portable example is:
+
+```bash
+npm run demo:scenarios -- --fixture=fixtures/scenarios-valid-mismatch.json
+```
+
+Expected output includes `fixture-match` with `Actual: APPROVE`, a mismatch for `fixture-wrong`, and exit status `1`. Malformed actions are rejected before engine evaluation:
+
+```bash
+npm run demo:scenarios -- --fixture=fixtures/scenarios-malformed-action.json
+# Output: INVALID: ... unknown enum / action.kind
+# Exit status: 1
+```
+
 This document reflects the **current implementation** in this repository.
 
 For security concerns, see [SECURITY.md](SECURITY.md). Do not report sensitive vulnerability details in public issues.
@@ -139,6 +155,7 @@ Fortexa currently does **not perform server-side signing or private-key custody*
 - Operators can forcefully revoke a compromised or stale session mapping via `DELETE /api/auth/wallet/revoke`. This deterministically removes the mapping from storage, requiring the user to reconnect their wallet.
 - Manual arbitrary wallet assignment in UI is removed.
 - `/api/stellar/balance` auto-syncs missing wallet mapping from session when possible.
+- Failed balance reads return a normalized Horizon category with a typed recovery action; the wallet card keeps the last successful observation separate from the current error and never retries a payment. See [docs/wallet-horizon-recovery.md](docs/wallet-horizon-recovery.md).
 
 ---
 
@@ -163,6 +180,46 @@ Decision outcomes:
 Before committing a policy change, operators can dry-run the unsaved draft from the Policy editor (**Run simulation**). The draft is evaluated against the seeded demo scenarios — and, optionally, a small recent-audit sample — and the result shows each action's `current → proposed` decision so risky edits surface before they go live.
 
 Simulation is strictly read-only: it never saves the policy and never consumes usage. Saving still happens only through `POST /api/policy`. See `src/lib/decision/simulate.ts` and `POST /api/policy/simulate`.
+
+### 6.1b Batch Preflight (Console)
+
+The Console's **Batch preflight** card lets an operator paste or load a local JSON file of independently evaluated actions and see each decision *without executing anything*. It is also available as `POST /api/decision/preflight` (operator role, rate limited).
+
+- **Input:** a JSON array of actions, or `{ "actions": [...] }`, using the same action shape as `/api/decision`. At most **50 rows** and **48 KiB**; larger input is refused (`413`) before any row is evaluated.
+- **Validation:** each malformed row is rejected with its zero-based `index`, a stable `row-N` reference and the failing field paths. Other rows are still evaluated.
+- **Evaluation:** every valid row runs through the same `evaluateDecision` engine as `/api/decision`, against one frozen policy and daily-usage snapshot. Rows do not see each other's spend, so reordering never changes an outcome. Repeated action ids are all evaluated and flagged with `duplicateOf`.
+- **Read-only:** no payment is built or submitted, no usage is consumed, no audit entry or policy is written.
+- **Filter and export:** filter by outcome in the UI, then **Export sanitized result**. The export carries the stable `row-N` reference, outcome, risk score and policy/finding codes only. Action ids, names, targets, domains, amounts, previews, metadata and free-text explanations are left out, and rejected rows keep their field paths, not their values.
+
+Example input (two valid rows and one malformed row, evaluated with the default policy and no spend recorded):
+
+```json
+[
+  { "id": "a1", "name": "Pay research API", "kind": "api_payment", "target": "research-pro:query", "domain": "api.safe-research.ai", "amountXLM": 18, "tool": "research-pro" },
+  { "id": "a2", "name": "Large transfer", "kind": "transfer", "target": "treasury:ops", "domain": "workers.fortexa-demo.stellar", "amountXLM": 180 },
+  { "id": "a3" }
+]
+```
+
+Expected sanitized export:
+
+```json
+{
+  "version": 1,
+  "summary": { "total": 3, "evaluated": 2, "rejected": 1, "counts": { "APPROVE": 1, "WARN": 0, "REQUIRE_APPROVAL": 1, "BLOCK": 0 } },
+  "rows": [
+    { "ref": "row-1", "index": 0, "decision": "APPROVE", "riskScore": 10, "requiresManualApproval": false, "triggeredPolicyCodes": [], "riskFindingCodes": [], "duplicateOf": [] },
+    { "ref": "row-2", "index": 1, "decision": "REQUIRE_APPROVAL", "riskScore": 24, "requiresManualApproval": true, "triggeredPolicyCodes": ["PER_TX_CAP_EXCEEDED"], "riskFindingCodes": ["LARGE_PAYMENT"], "duplicateOf": [] }
+  ],
+  "rejected": [{ "index": 2, "ref": "row-3", "errors": ["name", "kind", "target", "domain", "amountXLM"] }]
+}
+```
+
+See `src/lib/decision/batch-preflight.ts` and `src/components/batch-preflight-panel.tsx`.
+
+### 6.1c Policy Draft Recovery
+
+Unsaved policy edits are recovered after navigation or reload from a versioned `sessionStorage` draft scoped to the signed-in account and baseline revision. The editor offers a validated diff with explicit Restore and Discard controls, lists stale drafts from older revisions separately, clears drafts on sign-out or successful save, and keeps editing available when storage is blocked. Restoring a draft recomputes the allow/block conflict diagnostics and never restores a draft from another account. See [docs/policy-draft-recovery.md](docs/policy-draft-recovery.md) for a reproducible example.
 
 ### 6.2 Signed XDR Payment Path
 
@@ -199,7 +256,10 @@ Additional behavior:
 
 - Decisions are appended to audit store at evaluation time.
 - `/activity` reads entries by authenticated session user id.
+- Each decision has a stable deep link (`/activity?entry=<id>`) backed by the user-scoped `GET /api/audit/{id}` lookup; see [docs/audit-deep-links.md](docs/audit-deep-links.md).
 - Export endpoint supports `mine` and `all` scopes in JSON/CSV.
+- The activity timeline can reconcile a submitted payment against Stellar Testnet on demand via `GET /api/stellar/transaction-status?auditEntryId=…`. The lookup is read-only, resolves the transaction hash from the caller's own audit entry (never from the request), and reports one of `confirmed`, `unsuccessful`, `not_found`, or `unavailable`. It never submits or re-submits a transaction.
+- `/activity` keeps the bounded UTC decision-summary window with selected-cell drill-down, and adds a server-side spending comparison across two equal adjacent UTC windows with exact per-asset totals, duplicate-reference handling, incomplete-record counts and an accessible table. See [docs/activity-spending-comparison.md](docs/activity-spending-comparison.md).
 
 ### Hash chain integrity
 
@@ -485,6 +545,26 @@ Minimized policy:
 
 Use `--json` for the full report, `--budget <n>` to lower the evaluation cap, and `--trigger NONE` to preserve only the decision. A scenario whose original policy does not reproduce the target is reported as `Reproduced: no` and the command exits with status 1; it never claims a reduction it did not verify.
 
+### Checking stored policies before an upgrade
+
+`npm run policy:inspect -- <directory>` reads every `*.json` file directly inside a directory and says which stored policy documents would need migration, using `parseStoredPolicy` (`src/lib/policy/migrations.ts`) for every decision. It is strictly read-only: files are opened for reading only and nothing is written.
+
+```
+$ npm run policy:inspect -- src/lib/policy/__fixtures__
+Policy migration readiness: src/lib/policy/__fixtures__
+  11 examined: 4 current, 3 migratable, 4 rejected, 0 unreadable (0 not .json, ignored)
+  current     default.json
+  migratable  invalid-missing-hours.json  fills: allowedHours
+  ...
+  rejected    v0-missing-optional-fields.json  invalid-fields: allowedHours, blockedTools, riskThreshold
+Not ready (exit 1).
+```
+
+- **current**: loads as is. **migratable**: loads once the listed optional fields are filled from defaults. **rejected**: does not load; the report names the fields at fault (`invalid-fields`), or says `invalid-json`, `invalid-schema-version` or `unknown-schema-version`. Policy values are never copied into the report.
+- `--json` prints the same report as stable JSON (files sorted by name, fixed key order, includes `exitCode`).
+- Bounds: `--max-files N` (default 1000), `--max-bytes N` per file (default 1 MiB). Only regular files are read; symbolic links and directories named `*.json` are reported as `not-a-regular-file`.
+- Exit codes: `0` nothing rejected or unreadable, `1` a document is rejected, `2` a path is unreadable or the scan was cut short, `3` both, `64` usage error.
+
 ### Env example duplicate check
 
 `npm run check:env-duplicates` reads `.env.example`, skips blank lines and full-line comments, and exits non-zero when a variable name is assigned more than once. The report lists each duplicate key with its line numbers. CI runs the same command.
@@ -557,6 +637,12 @@ JSON `POST` routes that accept request bodies enforce a shared size limit before
 - `POST /api/policy/rollback` (`operator`)
 - `POST /api/policy/rollback/preview` (`operator`) — read-only rollback impact preview
 
+When a policy save returns a version conflict, the policy editor can compare the
+loaded baseline, local draft, and latest server policy. Non-overlapping field
+changes are combined; conflicting fields require an explicit local/server
+choice. Applying the preview rebases an unsaved draft on the latest version;
+the operator must still save it explicitly.
+
 ### Decision / Planning
 - `POST /api/decision` (`operator`)
 - `POST /api/decision/estimate` (`operator`, `signer`, `viewer`): read-only estimate of how an amount uses the per-transaction and daily limits, in exact stroops. Consumes no usage, writes no audit entry, never decides; the console shows it before a decision is recorded (`src/lib/decision/allowance-estimate.ts`).
@@ -564,6 +650,8 @@ JSON `POST` routes that accept request bodies enforce a shared size limit before
 
 ### Audit / Observability
 - `GET /api/audit`
+- `GET /api/audit/{id}` — single-record lookup for deep links; scoped to the session user and identical 404 for missing and cross-account ids (see [docs/audit-deep-links.md](docs/audit-deep-links.md))
+- `GET /api/audit/count` (`operator`) — returns only the number of audit rows with a non-empty Stellar transaction hash and the collection timestamp
 - `GET /api/audit/export?format=json|csv&scope=mine|all&from=<ISO8601>&to=<ISO8601>&decision=APPROVE|WARN|REQUIRE_APPROVAL|BLOCK&domain=<string>&actionId=<string>`
   - **Filters:** `from` / `to` (ISO 8601 date), `decision`, `domain`, `actionId` — all optional
   - **Scope:** `mine` (own entries) or `all` (operator only)
@@ -577,6 +665,7 @@ JSON `POST` routes that accept request bodies enforce a shared size limit before
     contract (what is redacted, what is preserved, and how to extend it).
 - `GET /api/health`
 - `GET /api/metrics` (`?format=prometheus`)
+- `GET /api/ops/submit-leases` (`operator`) — read-only aggregate of unresolved submission leases (`active`, `expired`, `unknownExpiry`, `collectedAt`); counts only, never keys or payloads
 
 ### Stellar
 - `GET /api/stellar/balance`
@@ -655,7 +744,7 @@ or `signedXdr` strings.
 - `/console` → Decisioning + payment execution console
 - `/policies` → Policy editor, history, rollback
 - `/scenarios` → Scenario gallery
-- `/activity` → Audit trail timeline
+- `/activity` → Audit trail timeline with deep links to individual decisions
 - `/ops` → Operations/telemetry dashboard
 - `404` → Branded not-found page (`src/app/not-found.tsx`) with safe navigation (`/` and `/console`) without path reflection
 
@@ -673,6 +762,7 @@ or `signedXdr` strings.
   - error rate
   - signed tx count
   - blocklist feed health (configured, domain count, last refresh, errors)
+  - unresolved submit lease counts (`active`, `expired`, `unknownExpiry`) from `GET /api/ops/submit-leases`, in a refreshable panel with loading and unavailable states
   - top routes + rolling trend
 
 Ops dashboard initial load is optimized so core telemetry renders first; slow TX-count fetch no longer blocks first paint.
@@ -709,6 +799,48 @@ Optional overrides:
 - Runner: `src/lib/storage/db.ts`
 - Tracking table: `fortexa_schema_migrations`
 - Manual run: `npm run db:migrate`
+
+#### Rehearsing migrations before a release
+
+Check an upgrade path in an isolated database before deploying it. The
+rehearsal creates a throwaway database, replays the production migration
+registry from a selectable historical revision with synthetic data, applies
+the remaining revisions, validates the expected tables and that the synthetic
+rows survived, re-runs the registry (a rerun must apply nothing new), and
+drops the throwaway database even when a revision fails. It never opens the
+production database: the admin URL is read only from
+`FORTEXA_REHEARSAL_ADMIN_URL`, must point at a maintenance database (for
+example `postgres`) on a non-production server, and is refused if it resolves
+to the same host and database as `DATABASE_URL`.
+
+```bash
+FORTEXA_REHEARSAL_ADMIN_URL=postgres://fortexa:secret@localhost:5432/postgres \
+  npm run db:rehearse-migrations -- --from 002_audit_hash_chain
+```
+
+Expected output (abridged):
+
+```json
+{
+  "database": "fortexa_rehearsal_1a2b3c4d5e6f",
+  "fromRevision": "002_audit_hash_chain",
+  "appliedBeforeSeed": ["001_initial_storage", "002_audit_hash_chain"],
+  "appliedAfterSeed": [
+    "003_submit_idempotency",
+    "004_wallet_expiration",
+    "005_audit_chain_sequence"
+  ],
+  "rerunApplied": [],
+  "syntheticRowsRetained": true,
+  "firstFailedRevision": null,
+  "cleanedUp": true
+}
+Migration rehearsal passed from 002_audit_hash_chain; throwaway database fortexa_rehearsal_1a2b3c4d5e6f dropped.
+```
+
+Omit `--from` (or pass `--from none`) for a fresh-install rehearsal. On
+failure the report names the first failed revision, later revisions are not
+attempted, and the exit code is non-zero.
 
 ---
 
@@ -770,6 +902,8 @@ Common Stellar Horizon failures during the signed payment flow:
 - **`tx_insufficient_fee`**: The provided fee is below the current network minimum. Increase the base fee.
 - **`op_no_destination`**: The destination account does not exist on the network. Verify the destination address.
 - **`op_underfunded`**: Your source wallet lacks the XLM necessary to complete the payment and satisfy the network base reserve.
+
+For wallet balance refresh failures, rate limits and offline recovery, see [docs/wallet-horizon-recovery.md](docs/wallet-horizon-recovery.md).
 
 ---
 
