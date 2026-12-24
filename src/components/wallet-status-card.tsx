@@ -7,6 +7,7 @@ import { Check, Copy, RefreshCw, Wallet } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { resolveWalletCardState, type WalletCardState } from "@/lib/auth/session-wallet";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
+import { useWalletReconciliation } from "@/lib/auth/use-wallet-reconciliation";
 import {
   HorizonErrorCategory,
   classifyHorizonError,
@@ -36,17 +37,6 @@ type WalletBalanceError = Error & {
   horizonCategory?: HorizonErrorCategory;
   retryAfterSeconds?: number;
 };
-
-/** Read the account currently selected in Freighter without prompting for access. */
-async function readConnectedAccount(): Promise<string | null> {
-  try {
-    const { getAddress } = await import("@stellar/freighter-api");
-    const result = await getAddress();
-    return result.address ? result.address : null;
-  } catch {
-    return null;
-  }
-}
 
 export type CopyState = "idle" | "copied" | "failed";
 
@@ -263,7 +253,10 @@ export function WalletStatusCard({
 }) {
   const router = useRouter();
   const session = useAuthSession();
-  const [detectedAccount, setDetectedAccount] = useState<string | null>(null);
+  const reconciliation = useWalletReconciliation({
+    linkedAccount: session.wallet,
+    detectedAccount: connectedAccountOverride,
+  });
   const [revoked, setRevoked] = useState(false);
   const [revoking, setRevoking] = useState(false);
   const [walletData, setData] = useState<WalletData | null>(null);
@@ -275,7 +268,13 @@ export function WalletStatusCard({
       (!session.wallet || !value.publicKey || value.publicKey === session.wallet);
   }
 
-  const data = walletData && matchesSession(walletData) ? walletData : null;
+  const reconciledData = (reconciliation.balance?.data ?? null) as WalletData | null;
+  const data =
+    walletData && matchesSession(walletData)
+      ? walletData
+      : reconciledData && matchesSession(reconciledData)
+        ? reconciledData
+        : null;
   const lastObservation = savedObservation && matchesSession(savedObservation.data) &&
     savedObservation.data.publicKey && savedObservation.data.publicKey === data?.publicKey
     ? savedObservation : null;
@@ -327,12 +326,6 @@ export function WalletStatusCard({
 
     void loadWallet();
 
-    if (connectedAccountOverride === undefined) {
-      void readConnectedAccount().then((account) => {
-        if (isActive) setDetectedAccount(account);
-      });
-    }
-
     return () => {
       isActive = false;
       controller.abort();
@@ -342,8 +335,7 @@ export function WalletStatusCard({
       }
     };
     // Account or session wallet changes cancel the in-flight read and its retries.
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- handlers close over stable setters only
-  }, [connectedAccountOverride, session.wallet, session.userId]);
+  }, [connectedAccountOverride, session.wallet, session.userId, reconciliation.detectedAccount]);
 
   // Recover automatically when the browser comes back online after an offline error.
   useEffect(() => {
@@ -363,7 +355,7 @@ export function WalletStatusCard({
     revoked,
     role: session.role,
     sessionWallet: session.wallet,
-    connectedAccount: connectedAccountOverride === undefined ? detectedAccount : connectedAccountOverride,
+    connectedAccount: reconciliation.detectedAccount,
   });
 
   async function handleRevoke() {
@@ -377,7 +369,6 @@ export function WalletStatusCard({
         setData(null);
         setLastObservation(null);
         setCurrentError(null);
-        setDetectedAccount(null);
       }
     } finally {
       setRevoking(false);
@@ -385,6 +376,7 @@ export function WalletStatusCard({
   }
 
   async function handleRefresh() {
+    void reconciliation.refresh();
     retryAbortRef.current?.abort();
     const controller = new AbortController();
     retryAbortRef.current = controller;
