@@ -12,6 +12,8 @@ import {
   RefreshCcw,
 } from "lucide-react";
 
+import { AllowanceEstimatePanel } from "@/components/allowance-estimate-panel";
+import { BatchPreflightPanel } from "@/components/batch-preflight-panel";
 import { DecisionBadge } from "@/components/decision-badge";
 import { DecisionResultView, type EngineDecisionResult } from "@/components/decision-result-view";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -21,6 +23,8 @@ import { Input } from "@/components/ui/input";
 import { Stepper } from "@/components/ui/stepper";
 import { signFreighterXdr, type FreighterSignErrorCode } from "@/lib/auth/freighter";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
+import { PLAN_ERRORS } from "@/lib/ai/plan-errors";
+import type { PlanReviewSummary } from "@/lib/ai/plan-filter";
 import { demoScenarios } from "@/lib/scenarios/seed";
 import type { AgentAction } from "@/lib/types/domain";
 import { cn } from "@/lib/utils/cn";
@@ -77,7 +81,12 @@ type BuildPaymentResponse = {
   buildAuthorization?: string;
 };
 
-type AgentPlanResponse = { ok?: boolean; error?: string; action?: AgentAction };
+type AgentPlanResponse = {
+  ok?: boolean;
+  error?: string;
+  action?: AgentAction;
+  summary?: PlanReviewSummary;
+};
 
 type ToastItem = { id: string; kind: "success" | "error"; text: string };
 
@@ -88,8 +97,84 @@ const WIZARD_STEPS = [
   { id: 4, label: "Execute" },
 ];
 
+function PlanReviewSummaryView({
+  summary,
+  selectedItemId,
+  onSelect,
+}: {
+  summary: PlanReviewSummary;
+  selectedItemId: string | null;
+  onSelect: (itemId: string) => void;
+}) {
+  const groups = [
+    {
+      label: "Allowed",
+      items: summary.items.filter((item) => item.outcomeCode === "allowed"),
+    },
+    {
+      label: "Dropped",
+      items: summary.items.filter(
+        (item) => item.outcomeCode === PLAN_ERRORS.ENGINE_DENIED,
+      ),
+    },
+  ];
+
+  return (
+    <div className="space-y-2 rounded-xl border border-[hsl(var(--border))] p-3">
+      <p className="text-xs text-[hsl(var(--muted-foreground))]">
+        Allowed payment total: {summary.allowedPaymentTotalXLM} XLM (
+        {summary.allowedPaymentTotalStroops} stroops)
+      </p>
+      {groups.map((group) => (
+        <details key={group.label}>
+          <summary className="cursor-pointer text-sm font-medium">
+            {group.label} ({group.items.length})
+          </summary>
+          <div className="mt-2 space-y-2">
+            {group.items.map((item) => {
+              const content = (
+                <>
+                  <span className="font-medium">{item.name}</span>
+                  <span className="block text-xs text-[hsl(var(--muted-foreground))]">
+                    {item.outcomeCode} · {item.decision} · {item.amountXLM} XLM · {item.domain}
+                  </span>
+                  {item.tool ? (
+                    <span className="block text-xs text-[hsl(var(--muted-foreground))]">
+                      Tool: {item.tool}
+                    </span>
+                  ) : null}
+                </>
+              );
+
+              return group.label === "Allowed" ? (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => onSelect(item.id)}
+                  className={cn(
+                    "w-full rounded-lg border p-2 text-left text-sm",
+                    selectedItemId === item.id
+                      ? "border-[hsl(var(--accent)/0.4)] bg-[hsl(var(--accent)/0.06)]"
+                      : "border-[hsl(var(--border))]",
+                  )}
+                >
+                  {content}
+                </button>
+              ) : (
+                <div key={item.id} className="rounded-lg border border-[hsl(var(--border))] p-2 text-sm">
+                  {content}
+                </div>
+              );
+            })}
+          </div>
+        </details>
+      ))}
+    </div>
+  );
+}
+
 export function DecisionConsole() {
-  const { isOperator, loading: sessionLoading } = useAuthSession();
+  const { isOperator, loading: sessionLoading, userId } = useAuthSession();
   const [step, setStep] = useState(1);
   const [intentMode, setIntentMode] = useState<"scenario" | "ai">("scenario");
   const [selectedScenarioId, setSelectedScenarioId] = useState(demoScenarios[0]?.id ?? "");
@@ -109,6 +194,8 @@ export function DecisionConsole() {
   const [agentGoal, setAgentGoal] = useState("Find safe market data provider and pay for premium query results.");
   const [agentContext, setAgentContext] = useState("Need reliable source with low risk and clear policy-compliant endpoint.");
   const [generatedAction, setGeneratedAction] = useState<AgentAction | null>(null);
+  const [planSummary, setPlanSummary] = useState<PlanReviewSummary | null>(null);
+  const [selectedPlanItemId, setSelectedPlanItemId] = useState<string | null>(null);
   const [generatingAction, setGeneratingAction] = useState(false);
   const [preparingXdr, setPreparingXdr] = useState(false);
   const [signing, setSigning] = useState(false);
@@ -116,6 +203,7 @@ export function DecisionConsole() {
   // React re-renders with `signing` still cannot open a competing wallet prompt.
   const signingRef = useRef(false);
   const evaluationInFlight = useRef(false);
+  const accountRef = useRef(userId ?? null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [signError, setSignError] = useState<{ code: FreighterSignErrorCode; message: string } | null>(null);
 
@@ -148,6 +236,25 @@ export function DecisionConsole() {
       setExecuteAmount(String(evaluatedAmount));
     }
   }, [step, evaluatedAmount, executeAmount]);
+
+  useEffect(() => {
+    const nextAccount = userId ?? null;
+    if (accountRef.current === nextAccount) return;
+
+    accountRef.current = nextAccount;
+    setDecisionData(null);
+    setAuthorizedAuditEntryId(null);
+    setPaymentBuildAuthorization(null);
+    setPaymentQuoteExpiresAt(null);
+    setUnsignedXdr("");
+    setSignedXdrInput("");
+    setSourcePublicKey("");
+    setSignError(null);
+    setSubmitErrorDetails(null);
+    setLastTxExplorerUrl(null);
+    setStep(1);
+    setMessage(null);
+  }, [userId]);
 
   function resetPreparedXdr() {
     setPaymentBuildAuthorization(null);
@@ -268,6 +375,7 @@ export function DecisionConsole() {
     if (!ensureOperator()) return;
     setGeneratingAction(true);
     setMessage(null);
+    setSelectedPlanItemId(null);
 
     try {
       const response = await fetch("/api/agent/plan", {
@@ -281,14 +389,17 @@ export function DecisionConsole() {
       });
 
       const payload = (await response.json()) as AgentPlanResponse;
+      setPlanSummary(payload.summary ?? null);
       if (!response.ok || payload.error || !payload.action) {
         const err = payload.error ?? "AI action generation failed.";
+        setGeneratedAction(null);
         setMessage(err);
         pushToast("error", err);
         return;
       }
 
       setGeneratedAction(payload.action);
+      setSelectedPlanItemId(payload.action.id);
       pushToast("success", "Action generated.");
     } catch (error) {
       const err = error instanceof Error ? error.message : "AI planning failed.";
@@ -502,6 +613,14 @@ export function DecisionConsole() {
         </Alert>
       ) : null}
 
+      {/* Read-only allowance estimate: shown only before a decision has been recorded,
+          because a recorded decision has already consumed usage. Advisory; the
+          decision engine stays authoritative. */}
+      {step <= 2 && !decisionData && activeAction ? (
+        <AllowanceEstimatePanel amount={String(activeAction.amountXLM)} />
+      ) : null}
+      <BatchPreflightPanel disabled={sessionLoading || !isOperator} />
+
       {/* Step 1: Intent */}
       {step === 1 ? (
         <Card>
@@ -572,6 +691,13 @@ export function DecisionConsole() {
                       {generatedAction.amountXLM} XLM → {generatedAction.domain}
                     </p>
                   </div>
+                ) : null}
+                {planSummary ? (
+                  <PlanReviewSummaryView
+                    summary={planSummary}
+                    selectedItemId={selectedPlanItemId}
+                    onSelect={setSelectedPlanItemId}
+                  />
                 ) : null}
               </div>
             )}

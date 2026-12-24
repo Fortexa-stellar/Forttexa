@@ -1,14 +1,15 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { DecisionBadge } from "@/components/decision-badge";
+import { ScenarioCoverage } from "@/components/scenario-coverage";
+import { buildTriggerCoverage, coverageFilterIds } from "@/lib/scenarios/coverage";
 import {
   buildScenarioCoverageMatrix,
   type ScenarioCoverageMatrix,
   type ScenarioEvaluation,
 } from "@/lib/scenarios/evaluate";
 import { demoScenarios } from "@/lib/scenarios/seed";
-import type { Scenario } from "@/lib/types/domain";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import type { PolicyConfig } from "@/lib/types/domain";
@@ -20,11 +21,14 @@ export function ScenariosCatalog({
 }) {
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedDecision, setSelectedDecision] = useState<string>("ALL");
+  const [selectedCoverage, setSelectedCoverage] = useState<string | null>(null);
   const [matrix, setMatrix] = useState<ScenarioCoverageMatrix | null>(null);
   const [matrixStatus, setMatrixStatus] = useState("Loading coverage...");
 
+  const latestRequest = useRef(0);
+
   async function refreshCoverage() {
-    setMatrixStatus("Refreshing coverage...");
+    const request = ++latestRequest.current;
     try {
       const response = await fetch("/api/policy", { cache: "no-store" });
       const payload = await response.json() as { policy?: PolicyConfig; version?: number };
@@ -36,26 +40,32 @@ export function ScenariosCatalog({
         policyVersion: payload.version,
         scenarios: demoScenarios,
       });
+      if (request !== latestRequest.current) return;
       setMatrix(next);
       setMatrixStatus(`Coverage for policy v${next.policyVersion}`);
     } catch (error) {
+      if (request !== latestRequest.current) return;
       setMatrixStatus(error instanceof Error ? error.message : "Coverage refresh failed.");
     }
   }
 
   useEffect(() => {
     void refreshCoverage();
+    return () => { latestRequest.current += 1; };
   }, []);
 
-  /** The decision the engine currently produces - not the hard-coded seed label. */
-  const engineDecision = (scenario: Scenario) =>
-    evaluations.find((evaluation) => evaluation.scenario.id === scenario.id)?.actual ??
-    scenario.expectedDecision;
+  /**
+   * The decision the engine currently produces - not the hard-coded seed label.
+   * Scenarios whose evaluation failed have no entry and no decision.
+   */
+  const engineDecisions = useMemo(
+    () => new Map(evaluations.map((evaluation) => [evaluation.scenario.id, evaluation.actual])),
+    [evaluations]
+  );
+  const coverage = useMemo(() => buildTriggerCoverage(demoScenarios, evaluations), [evaluations]);
 
   const filteredScenarios = useMemo(() => {
-    const evaluationByScenario = new Map(
-      evaluations.map((evaluation) => [evaluation.scenario.id, evaluation])
-    );
+    const coveredIds = selectedCoverage === null ? null : coverageFilterIds(coverage).get(selectedCoverage) ?? [];
 
     return demoScenarios.filter((scenario) => {
       const query = searchQuery.trim().toLowerCase();
@@ -67,47 +77,53 @@ export function ScenariosCatalog({
         scenario.action.domain.toLowerCase().includes(query) ||
         (scenario.action.tool?.toLowerCase().includes(query) ?? false);
 
-      const actualDecision =
-        evaluationByScenario.get(scenario.id)?.actual ?? scenario.expectedDecision;
       const matchesDecision =
-        selectedDecision === "ALL" || actualDecision === selectedDecision;
+        selectedDecision === "ALL" || engineDecisions.get(scenario.id) === selectedDecision;
+      const matchesCoverage = coveredIds === null || coveredIds.includes(scenario.id);
 
-      return matchesSearch && matchesDecision;
+      return matchesSearch && matchesDecision && matchesCoverage;
     });
-  }, [evaluations, searchQuery, selectedDecision]);
+  }, [coverage, engineDecisions, searchQuery, selectedCoverage, selectedDecision]);
 
   const clearFilters = () => {
     setSearchQuery("");
     setSelectedDecision("ALL");
+    setSelectedCoverage(null);
   };
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="relative flex-1 max-w-md">
-          <Input
-            type="text"
-            placeholder="Search scenarios..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full"
-            id="scenario-search-input"
-          />
+      <div className="space-y-4">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="relative flex-1 max-w-md">
+            <Input
+              type="text"
+              placeholder="Search scenarios..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full"
+              id="scenario-search-input"
+            />
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {["ALL", "APPROVE", "WARN", "REQUIRE_APPROVAL", "BLOCK"].map((decision) => (
+              <Button
+                key={decision}
+                variant={selectedDecision === decision ? "default" : "outline"}
+                size="sm"
+                onClick={() => setSelectedDecision(decision)}
+                className="capitalize"
+                id={`filter-${decision.toLowerCase()}`}
+              >
+                {decision === "ALL" ? "All" : decision.replace("_", " ").toLowerCase()}
+              </Button>
+            ))}
+          </div>
         </div>
-        <div className="flex flex-wrap gap-2">
-          {["ALL", "APPROVE", "WARN", "REQUIRE_APPROVAL", "BLOCK"].map((decision) => (
-            <Button
-              key={decision}
-              variant={selectedDecision === decision ? "default" : "outline"}
-              size="sm"
-              onClick={() => setSelectedDecision(decision)}
-              className="capitalize"
-              id={`filter-${decision.toLowerCase()}`}
-            >
-              {decision === "ALL" ? "All" : decision.replace("_", " ").toLowerCase()}
-            </Button>
-          ))}
-        </div>
+        <ScenarioCoverage index={coverage} selected={selectedCoverage} onSelect={setSelectedCoverage} />
+        <p role="status" className="text-sm text-[hsl(var(--muted-foreground))]">
+          Showing {filteredScenarios.length} of {demoScenarios.length} scenarios
+        </p>
       </div>
 
       <section className="surface-elevated p-4" aria-labelledby="coverage-title">
@@ -116,7 +132,7 @@ export function ScenariosCatalog({
             <h2 id="coverage-title" className="font-medium">Decision coverage matrix</h2>
             <p className="text-xs text-[hsl(var(--muted-foreground))]" role="status">{matrixStatus}</p>
           </div>
-          <Button type="button" variant="outline" size="sm" onClick={refreshCoverage}>
+          <Button type="button" variant="outline" size="sm" onClick={() => { setMatrixStatus("Refreshing coverage..."); void refreshCoverage(); }}>
             Refresh
           </Button>
         </div>
@@ -212,7 +228,7 @@ export function ScenariosCatalog({
             >
               <div className="mb-3 flex items-start justify-between gap-3">
                 <p className="font-medium">{scenario.title}</p>
-                <DecisionBadge decision={engineDecision(scenario)} />
+                <DecisionBadge decision={engineDecisions.get(scenario.id) ?? "NOT EVALUATED"} />
               </div>
               <p className="mb-4 text-sm text-[hsl(var(--muted-foreground))]">{scenario.description}</p>
               <dl className="grid gap-2 text-xs text-[hsl(var(--muted-foreground))]">
@@ -230,7 +246,7 @@ export function ScenariosCatalog({
                 </div>
                 <div className="flex justify-between">
                   <dt>Engine decision</dt>
-                  <dd data-engine-decision={scenario.id}>{engineDecision(scenario)}</dd>
+                  <dd data-engine-decision={scenario.id}>{engineDecisions.get(scenario.id) ?? "Evaluation failed"}</dd>
                 </div>
               </dl>
             </div>

@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   parseXlmNumberToStroops,
   parseXlmToStroops,
+  remainingCountBudget,
+  remainingStroopBudget,
   stroopsToXlmString,
   STROOPS_PER_XLM,
   toNearestStroops,
@@ -112,6 +114,29 @@ describe("stroopsToXlmString", () => {
     expect(stroopsToXlmString(1n)).toBe("0.0000001");
     expect(stroopsToXlmString(STROOPS_PER_XLM)).toBe("1.0000000");
     expect(stroopsToXlmString(1_234_567_891n)).toBe("123.4567891");
+  });
+
+  describe("remaining budgets", () => {
+    it("distinguishes available, reached and exceeded stroop budgets", () => {
+      expect(remainingStroopBudget(10n, 3n)).toEqual({
+        remainingStroops: 7n,
+        status: "available",
+      });
+      expect(remainingStroopBudget(0n, 0n)).toEqual({
+        remainingStroops: 0n,
+        status: "at_limit",
+      });
+      expect(remainingStroopBudget(10n, 11n)).toEqual({
+        remainingStroops: 0n,
+        status: "over_limit",
+      });
+    });
+
+    it("uses the same boundary semantics for tool-call counts", () => {
+      expect(remainingCountBudget(5, 4)).toEqual({ remaining: 1, status: "available" });
+      expect(remainingCountBudget(0, 0)).toEqual({ remaining: 0, status: "at_limit" });
+      expect(remainingCountBudget(5, 6)).toEqual({ remaining: 0, status: "over_limit" });
+    });
   });
 
   it("round-trips through parsing", () => {

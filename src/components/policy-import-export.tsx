@@ -7,7 +7,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import type { PolicyConfig } from "@/lib/types/domain";
-import { exportPolicyDocument, parsePolicyImport, policyImportMatchesActive, type PolicyExport } from "@/lib/policy/import-export";
+import { parsePolicyImport, policyImportMatchesActive, type PolicyExport } from "@/lib/policy/import-export";
 import { generatePolicyDiff, groupDiffChanges } from "@/lib/validation/diff";
 import {
   buildPortableSettingsExport,
@@ -127,6 +127,15 @@ export function PolicyImportExport({
           return;
         }
 
+        if (parsed && typeof parsed === "object" && "format" in parsed && parsed.format === "fortexa-settings-export") {
+          const portable = parsePortableSettingsExport(parsed);
+          if (!portable.ok) {
+            setImportState({ status: "error", error: portable.error });
+            return;
+          }
+          const { policy, policyVersion } = portable.document.settings;
+          parsed = { format: "fortexa-policy-export", active: true, version: policyVersion, policy };
+        }
         const result = parsePolicyImport(parsed);
         if (!result.ok) {
           setImportState({ status: "error", error: result.error });

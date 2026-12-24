@@ -4,7 +4,13 @@ import type {
   SecurityEvaluation,
   SecurityFinding,
 } from "@/lib/types/domain";
-import { fetchBlocklist, getBlocklistHealth } from "@/lib/security/blocklist";
+import {
+  BlocklistFetchError,
+  BlocklistUrlError,
+  fetchBlocklist,
+  getBlocklistTimeoutMs,
+  getCachedBlocklist,
+} from "@/lib/security/blocklist";
 
 /** Configuration for analyzer timeout behavior. */
 export interface AnalyzerConfig {
@@ -15,14 +21,6 @@ export interface AnalyzerConfig {
 export const defaultAnalyzerConfig: AnalyzerConfig = {
   blocklistTimeoutMs: 5000,
 };
-
-export function getAnalyzerConfig(): AnalyzerConfig {
-  const configured = process.env.FORTEXA_BLOCKLIST_TIMEOUT_MS;
-  if (!configured) return defaultAnalyzerConfig;
-  const parsed = Number.parseInt(configured, 10);
-  if (!Number.isFinite(parsed) || parsed < 100) return defaultAnalyzerConfig;
-  return { blocklistTimeoutMs: parsed };
-}
 
 const suspiciousPatterns = [
   /ignore\s+all\s+previous\s+instructions/i,
@@ -164,29 +162,20 @@ async function fetchBlocklistWithTimeout(): Promise<{
   status: BlocklistFetchStatus;
 }> {
   try {
-    const blocklist: string[] = await fetchBlocklist();
-    const health = getBlocklistHealth();
-    if (health.lastError) {
-      return {
-        blocklist,
-        status: {
-          blocked: true,
-          timedOut: false,
-          error: health.lastError,
-        },
-      };
-    }
+    const blocklist = await fetchBlocklist();
     return { blocklist, status: { blocked: false, timedOut: false } };
   } catch (err) {
-    const isTimeout = err instanceof Error && err.name === "AbortError";
-    const health = getBlocklistHealth();
-    const blocklist: string[] = [];
+    const error = err instanceof BlocklistFetchError
+      ? err.code
+      : err instanceof BlocklistUrlError
+        ? "BLOCKLIST_URL_INVALID"
+        : "BLOCKLIST_FETCH_FAILED";
     return {
-      blocklist,
+      blocklist: getCachedBlocklist(),
       status: {
         blocked: true,
-        timedOut: isTimeout || /abort|timeout/i.test(health.lastError || ""),
-        error: health.lastError || "Blocklist fetch failed",
+        timedOut: error === "BLOCKLIST_FETCH_TIMEOUT",
+        error,
       },
     };
   }

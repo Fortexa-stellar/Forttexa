@@ -7,6 +7,7 @@ import type {
   DecisionResult,
   DecisionType,
   PolicyConfig,
+  PolicyTrigger,
 } from "@/lib/types/domain";
 
 /**
@@ -51,6 +52,55 @@ export interface SimulationSummary {
 export interface SimulationReport {
   cases: SimulationCaseResult[];
   summary: SimulationSummary;
+}
+
+/**
+ * Request state for a policy simulation.
+ *
+ * The submitted draft key is kept separate from the live editor draft. A
+ * response is only applicable when its request id is still current and the
+ * submitted key still matches the live draft.
+ */
+export type SimulationRequestLifecycle =
+  | { status: "idle" }
+  | {
+      status: "pending";
+      requestId: number;
+      submittedDraftKey: string;
+    }
+  | {
+      status: "succeeded";
+      requestId: number;
+      submittedDraftKey: string;
+    }
+  | {
+      status: "failed";
+      requestId: number;
+      submittedDraftKey: string;
+      error: string;
+    };
+
+export function beginSimulationRequest(
+  requestId: number,
+  submittedDraftKey: string,
+): SimulationRequestLifecycle {
+  return {
+    status: "pending",
+    requestId,
+    submittedDraftKey,
+  };
+}
+
+export function isSimulationRequestCurrent(
+  lifecycle: SimulationRequestLifecycle,
+  requestId: number,
+  liveDraftKey: string,
+): boolean {
+  return (
+    lifecycle.status === "pending" &&
+    lifecycle.requestId === requestId &&
+    lifecycle.submittedDraftKey === liveDraftKey
+  );
 }
 
 function emptyDecisionCounts(): Record<DecisionType, number> {
@@ -163,4 +213,67 @@ export async function simulatePolicyRollback(params: {
     cases: params.cases,
     usage: params.usage,
   });
+}
+
+export interface SampleCaseVersionResult {
+  version: number;
+  decision: DecisionType;
+  triggeredPolicies: PolicyTrigger[];
+}
+
+export interface SampleCaseTransition {
+  fromVersion: number;
+  toVersion: number;
+  decisionChanged: boolean;
+  fromDecision: DecisionType;
+  toDecision: DecisionType;
+  addedTriggerCodes: string[];
+  removedTriggerCodes: string[];
+}
+
+export async function simulateSampleCase(
+  inputCase: SimulationInputCase,
+  versionedPolicies: Array<{ version: number; policy: PolicyConfig }>,
+  usage: DailyUsage,
+): Promise<{
+  perVersion: SampleCaseVersionResult[];
+  transitions: SampleCaseTransition[];
+}> {
+  const sorted = [...versionedPolicies].sort((a, b) => a.version - b.version);
+
+  const perVersion: SampleCaseVersionResult[] = [];
+  for (const { version, policy } of sorted) {
+    const result = await evaluateDecision(inputCase.action, policy, usage);
+    perVersion.push({
+      version,
+      decision: result.decision,
+      triggeredPolicies: result.triggeredPolicies,
+    });
+  }
+
+  const transitions: SampleCaseTransition[] = [];
+  for (let i = 1; i < perVersion.length; i++) {
+    const prev = perVersion[i - 1];
+    const curr = perVersion[i];
+
+    const decisionChanged = prev.decision !== curr.decision;
+
+    const prevTriggerCodes = new Set(prev.triggeredPolicies.map((t) => t.code));
+    const currTriggerCodes = new Set(curr.triggeredPolicies.map((t) => t.code));
+
+    const addedTriggers = [...currTriggerCodes].filter((code) => !prevTriggerCodes.has(code));
+    const removedTriggers = [...prevTriggerCodes].filter((code) => !currTriggerCodes.has(code));
+
+    transitions.push({
+      fromVersion: prev.version,
+      toVersion: curr.version,
+      decisionChanged,
+      fromDecision: prev.decision,
+      toDecision: curr.decision,
+      addedTriggerCodes: addedTriggers,
+      removedTriggerCodes: removedTriggers,
+    });
+  }
+
+  return { perVersion, transitions };
 }
