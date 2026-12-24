@@ -19,8 +19,21 @@ import {
   type PolicyFieldErrors,
   type PolicyValidationGate,
 } from "@/lib/policy/activation";
+import {
+  findPolicyConflicts,
+  policyRowRange,
+  removePolicyRow,
+  type PolicyConflictOccurrence,
+  type PolicyListDraft,
+} from "@/lib/policy/conflicts";
 import type { DecisionType, PolicyConfig } from "@/lib/types/domain";
 import { hasSensitiveField } from "@/lib/settings/save-safety";
+import {
+  POLICY_CONFLICTS_TITLE_ID,
+  POLICY_LIST_LABELS,
+  PolicyConflicts,
+  policyListInputId,
+} from "@/components/policy-conflicts";
 import { PolicyImportExport } from "@/components/policy-import-export";
 import type { PolicyExport } from "@/lib/policy/import-export";
 
@@ -45,6 +58,13 @@ type PolicyConflictState = {
   currentVersion: number;
   currentUpdatedAt: string | null;
   message: string;
+};
+
+/** A conflict removal and the field text on both sides of it. */
+type ConflictRemoval = {
+  occurrence: PolicyConflictOccurrence;
+  before: string;
+  after: string;
 };
 
 type PolicyHistoryEntry = {
@@ -115,6 +135,7 @@ export function PolicyEditor({
   const [previewingRollback, setPreviewingRollback] = useState(false);
   const [validationGate, setValidationGate] = useState<PolicyValidationGate>(INITIAL_POLICY_VALIDATION_GATE);
   const [serverNetworkMatches, setServerNetworkMatches] = useState<boolean | null>(null);
+  const [conflictRemoval, setConflictRemoval] = useState<ConflictRemoval | null>(null);
 
   const sensitivePayload = hasSensitiveField(policy);
   const networkMismatch = !networkMatches || serverNetworkMatches === false;
@@ -138,6 +159,55 @@ export function PolicyEditor({
   const activateBlocked = draftIsBlockedByFailedValidation(validationGate, currentDraftKey);
   /** Activation is only possible after the validate route accepted this exact draft. */
   const activateUnlocked = canActivateDraft(validationGate, currentDraftKey);
+  /** A result for an earlier draft says nothing about this one, so it is not shown. */
+  const visibleValidationGate =
+    validationGate.draftKey === currentDraftKey ? validationGate : INITIAL_POLICY_VALIDATION_GATE;
+
+  const listDraft: PolicyListDraft = { allowedDomains, blockedDomains, allowedTools, blockedTools };
+  const listSetters = {
+    allowedDomains: setAllowedDomains,
+    blockedDomains: setBlockedDomains,
+    allowedTools: setAllowedTools,
+    blockedTools: setBlockedTools,
+  };
+  const listConflicts = findPolicyConflicts(listDraft);
+  /** Undo is only offered while the field is untouched, so it can never drop later edits. */
+  const undoableRemoval =
+    conflictRemoval && listDraft[conflictRemoval.occurrence.field] === conflictRemoval.after ? conflictRemoval : null;
+
+  function jumpToOccurrence({ field, row }: PolicyConflictOccurrence) {
+    const input = document.getElementById(policyListInputId(field)) as HTMLTextAreaElement | null;
+    if (!input) return;
+
+    // A disabled field cannot take focus, so read-only viewers land on its container.
+    if (input.disabled) {
+      input.parentElement?.focus();
+    } else {
+      input.focus();
+    }
+    const { start, end } = policyRowRange(listDraft[field], row);
+    input.setSelectionRange(start, end);
+    input.scrollTop = (input.scrollHeight / listDraft[field].split("\n").length) * row;
+  }
+
+  function removeOccurrence(occurrence: PolicyConflictOccurrence) {
+    if (writeDisabled) return;
+
+    const before = listDraft[occurrence.field];
+    const after = removePolicyRow(before, occurrence.row);
+    listSetters[occurrence.field](after);
+    setConflictRemoval({ occurrence, before, after });
+    // The pressed button disappears with its row; keep keyboard focus in the panel.
+    document.getElementById(POLICY_CONFLICTS_TITLE_ID)?.focus();
+  }
+
+  function undoRemoval() {
+    if (writeDisabled || !undoableRemoval) return;
+
+    listSetters[undoableRemoval.occurrence.field](undoableRemoval.before);
+    setConflictRemoval(null);
+    document.getElementById(POLICY_CONFLICTS_TITLE_ID)?.focus();
+  }
 
   const loadPolicy = useCallback(async () => {
     setLoading(true);
@@ -291,7 +361,7 @@ export function PolicyEditor({
         if (payload.details?.fieldErrors) {
           setValidationGate({
             status: "invalid",
-            draftKey: null,
+            draftKey: serializePolicyDraft(nextPolicy),
             errors: [],
             fieldErrors: payload.details.fieldErrors,
           });
@@ -682,8 +752,13 @@ export function PolicyEditor({
           <CardHeader>
             <CardTitle>Allowed domains</CardTitle>
           </CardHeader>
-          <CardContent>
+          <CardContent
+            tabIndex={-1}
+            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+          >
             <textarea
+              id={policyListInputId("allowedDomains")}
+              aria-label={POLICY_LIST_LABELS.allowedDomains}
               className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
               value={allowedDomains}
               disabled={writeDisabled}
@@ -695,8 +770,13 @@ export function PolicyEditor({
           <CardHeader>
             <CardTitle>Blocked domains</CardTitle>
           </CardHeader>
-          <CardContent>
+          <CardContent
+            tabIndex={-1}
+            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+          >
             <textarea
+              id={policyListInputId("blockedDomains")}
+              aria-label={POLICY_LIST_LABELS.blockedDomains}
               className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
               value={blockedDomains}
               disabled={writeDisabled}
@@ -708,8 +788,13 @@ export function PolicyEditor({
           <CardHeader>
             <CardTitle>Allowed tools</CardTitle>
           </CardHeader>
-          <CardContent>
+          <CardContent
+            tabIndex={-1}
+            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+          >
             <textarea
+              id={policyListInputId("allowedTools")}
+              aria-label={POLICY_LIST_LABELS.allowedTools}
               className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
               value={allowedTools}
               disabled={writeDisabled}
@@ -721,8 +806,13 @@ export function PolicyEditor({
           <CardHeader>
             <CardTitle>Blocked tools</CardTitle>
           </CardHeader>
-          <CardContent>
+          <CardContent
+            tabIndex={-1}
+            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+          >
             <textarea
+              id={policyListInputId("blockedTools")}
+              aria-label={POLICY_LIST_LABELS.blockedTools}
               className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
               value={blockedTools}
               disabled={writeDisabled}
@@ -731,6 +821,15 @@ export function PolicyEditor({
           </CardContent>
         </Card>
       </section>
+
+      <PolicyConflicts
+        conflicts={listConflicts}
+        canEdit={!writeDisabled}
+        removed={undoableRemoval?.occurrence ?? null}
+        onJump={jumpToOccurrence}
+        onRemove={removeOccurrence}
+        onUndo={undoRemoval}
+      />
 
         <PolicyImportExport
           currentPolicy={policy}
@@ -919,14 +1018,14 @@ export function PolicyEditor({
         <Button variant="outline" onClick={loadHistory} disabled={loading}>Reload History</Button>
       </div>
 
-      {validationGate.status === "valid" ? (
+      {visibleValidationGate.status === "valid" ? (
         <Alert className="border-emerald-500/40 bg-emerald-500/10" data-testid="policy-validation-status">
           <AlertTitle>Draft validated</AlertTitle>
           <AlertDescription>
             The validate route accepted this exact document. Activation is unlocked until you edit the draft.
           </AlertDescription>
         </Alert>
-      ) : validationGate.status === "invalid" ? (
+      ) : visibleValidationGate.status === "invalid" ? (
         <Alert className="border-red-500/40 bg-red-500/10" data-testid="policy-validation-status">
           <AlertTitle>Validation failed — activation is disabled</AlertTitle>
           <AlertDescription>
@@ -935,7 +1034,7 @@ export function PolicyEditor({
               unmodified.
             </p>
             <ul className="mt-2 list-disc space-y-1 pl-4">
-              {buildValidationDisplayErrors(validationGate).map((error) => (
+              {buildValidationDisplayErrors(visibleValidationGate).map((error) => (
                 <li key={error} className="break-words font-mono text-xs">
                   {error}
                 </li>
