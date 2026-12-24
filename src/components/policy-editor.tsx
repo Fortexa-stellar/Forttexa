@@ -35,7 +35,6 @@ import {
 } from "@/lib/policy/activation";
 import {
   previewBulkEdit,
-  applyBulkEdit,
   validSelectionsFor,
   type BulkEdit,
   type BulkEditResult,
@@ -318,6 +317,7 @@ export function PolicyEditor({
 
   /** Clear selections that no longer exist in the given policy (policy switch). */
   function clearInvalidSelections(nextPolicy: PolicyConfig) {
+    handleBulkRevert();
     setBulkSelections((prev) => {
       const next: Record<RuleListField, Set<string>> = { ...prev };
       for (const field of RULE_LIST_FIELDS) {
@@ -338,9 +338,17 @@ export function PolicyEditor({
 
   /** Apply the staged bulk edit to the draft and clear the staging state. */
   function handleBulkApply() {
-    if (!policy || !pendingEdit) return;
+    if (!policy || !pendingEdit || writeDisabled || !bulkPreview?.valid) return;
     const draft = buildDraftPolicy(policy);
-    const next = applyBulkEdit(draft, pendingEdit);
+    const checked = previewBulkEdit(draft, pendingEdit);
+    if (!checked.valid || JSON.stringify(checked.proposed) !== JSON.stringify(bulkPreview.proposed)) {
+      handleBulkRevert();
+      setStatus("The draft changed. Preview the bulk edit again.");
+      return;
+    }
+    invalidateSimulation();
+    setConflictRemoval(null);
+    const next = checked.proposed;
 
     const touched = new Set<RuleListField>();
     touched.add(pendingEdit.field);
@@ -1408,96 +1416,182 @@ export function PolicyEditor({
       </Card>
 
       <section className="grid gap-4 lg:grid-cols-2">
-        <DestinationListEditor
-          field="allowedDomains"
-          label="Allowed domains"
-          values={textToList(allowedDomains)}
-          selected={bulkSelections.allowedDomains}
-          onSelectionChange={(next) =>
-            setBulkSelections((prev) => ({ ...prev, allowedDomains: next }))
-          }
-          disabled={writeDisabled}
-          pendingEdit={pendingEdit?.field === "allowedDomains" ? pendingEdit : null}
-          preview={
-            bulkPreview && pendingEdit?.field === "allowedDomains" ? bulkPreview : null
-          }
-          onPreviewEdit={handleBulkPreview}
-          onApplyEdit={handleBulkApply}
-          onRevertEdit={handleBulkRevert}
-          moveTargets={[
-            { field: "blockedDomains", label: "Blocked domains" },
-            { field: "allowedTools", label: "Allowed tools" },
-            { field: "blockedTools", label: "Blocked tools" },
-          ]}
-        />
-        <DestinationListEditor
-          field="blockedDomains"
-          label="Blocked domains"
-          values={textToList(blockedDomains)}
-          selected={bulkSelections.blockedDomains}
-          onSelectionChange={(next) =>
-            setBulkSelections((prev) => ({ ...prev, blockedDomains: next }))
-          }
-          disabled={writeDisabled}
-          pendingEdit={pendingEdit?.field === "blockedDomains" ? pendingEdit : null}
-          preview={
-            bulkPreview && pendingEdit?.field === "blockedDomains" ? bulkPreview : null
-          }
-          onPreviewEdit={handleBulkPreview}
-          onApplyEdit={handleBulkApply}
-          onRevertEdit={handleBulkRevert}
-          moveTargets={[
-            { field: "allowedDomains", label: "Allowed domains" },
-            { field: "allowedTools", label: "Allowed tools" },
-            { field: "blockedTools", label: "Blocked tools" },
-          ]}
-        />
-        <DestinationListEditor
-          field="allowedTools"
-          label="Allowed tools"
-          values={textToList(allowedTools)}
-          selected={bulkSelections.allowedTools}
-          onSelectionChange={(next) =>
-            setBulkSelections((prev) => ({ ...prev, allowedTools: next }))
-          }
-          disabled={writeDisabled}
-          pendingEdit={pendingEdit?.field === "allowedTools" ? pendingEdit : null}
-          preview={
-            bulkPreview && pendingEdit?.field === "allowedTools" ? bulkPreview : null
-          }
-          onPreviewEdit={handleBulkPreview}
-          onApplyEdit={handleBulkApply}
-          onRevertEdit={handleBulkRevert}
-          moveTargets={[
-            { field: "allowedDomains", label: "Allowed domains" },
-            { field: "blockedDomains", label: "Blocked domains" },
-            { field: "blockedTools", label: "Blocked tools" },
-          ]}
-        />
-        <DestinationListEditor
-          field="blockedTools"
-          label="Blocked tools"
-          values={textToList(blockedTools)}
-          selected={bulkSelections.blockedTools}
-          onSelectionChange={(next) =>
-            setBulkSelections((prev) => ({ ...prev, blockedTools: next }))
-          }
-          disabled={writeDisabled}
-          pendingEdit={pendingEdit?.field === "blockedTools" ? pendingEdit : null}
-          preview={
-            bulkPreview && pendingEdit?.field === "blockedTools" ? bulkPreview : null
-          }
-          onPreviewEdit={handleBulkPreview}
-          onApplyEdit={handleBulkApply}
-          onRevertEdit={handleBulkRevert}
-          moveTargets={[
-            { field: "allowedDomains", label: "Allowed domains" },
-            { field: "blockedDomains", label: "Blocked domains" },
-            { field: "allowedTools", label: "Allowed tools" },
-          ]}
-        />
-
+        <Card>
+          <CardHeader>
+            <CardTitle>Allowed domains</CardTitle>
+          </CardHeader>
+          <CardContent
+            tabIndex={-1}
+            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+          >
+            <textarea
+              id={policyListInputId("allowedDomains")}
+              aria-label={POLICY_LIST_LABELS.allowedDomains}
+              className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+              value={allowedDomains}
+              disabled={writeDisabled}
+              onChange={(event) => {
+                invalidateSimulation();
+                setAllowedDomains(event.target.value);
+              }}
+            />
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader>
+            <CardTitle>Blocked domains</CardTitle>
+          </CardHeader>
+          <CardContent
+            tabIndex={-1}
+            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+          >
+            <textarea
+              id={policyListInputId("blockedDomains")}
+              aria-label={POLICY_LIST_LABELS.blockedDomains}
+              className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+              value={blockedDomains}
+              disabled={writeDisabled}
+              onChange={(event) => {
+                invalidateSimulation();
+                setBlockedDomains(event.target.value);
+              }}
+            />
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader>
+            <CardTitle>Allowed tools</CardTitle>
+          </CardHeader>
+          <CardContent
+            tabIndex={-1}
+            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+          >
+            <textarea
+              id={policyListInputId("allowedTools")}
+              aria-label={POLICY_LIST_LABELS.allowedTools}
+              className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+              value={allowedTools}
+              disabled={writeDisabled}
+              onChange={(event) => {
+                invalidateSimulation();
+                setAllowedTools(event.target.value);
+              }}
+            />
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader>
+            <CardTitle>Blocked tools</CardTitle>
+          </CardHeader>
+          <CardContent
+            tabIndex={-1}
+            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+          >
+            <textarea
+              id={policyListInputId("blockedTools")}
+              aria-label={POLICY_LIST_LABELS.blockedTools}
+              className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+              value={blockedTools}
+              disabled={writeDisabled}
+              onChange={(event) => {
+                invalidateSimulation();
+                setBlockedTools(event.target.value);
+              }}
+            />
+          </CardContent>
+        </Card>
       </section>
+
+      <details>
+        <summary className="cursor-pointer">Bulk actions</summary>
+        <section className="grid gap-4 lg:grid-cols-2">
+          <DestinationListEditor
+            field="allowedDomains"
+            label="Allowed domains"
+            values={textToList(allowedDomains)}
+            selected={bulkSelections.allowedDomains}
+            onSelectionChange={(next) => {
+              handleBulkRevert();
+              setBulkSelections((prev) => ({ ...prev, allowedDomains: next }));
+            }}
+            disabled={writeDisabled}
+            pendingEdit={pendingEdit?.field === "allowedDomains" ? pendingEdit : null}
+            preview={
+              bulkPreview && pendingEdit?.field === "allowedDomains" ? bulkPreview : null
+            }
+            onPreviewEdit={handleBulkPreview}
+            onApplyEdit={handleBulkApply}
+            onRevertEdit={handleBulkRevert}
+            moveTargets={[
+              { field: "blockedDomains", label: "Blocked domains" },
+            ]}
+          />
+          <DestinationListEditor
+            field="blockedDomains"
+            label="Blocked domains"
+            values={textToList(blockedDomains)}
+            selected={bulkSelections.blockedDomains}
+            onSelectionChange={(next) => {
+              handleBulkRevert();
+              setBulkSelections((prev) => ({ ...prev, blockedDomains: next }));
+            }}
+            disabled={writeDisabled}
+            pendingEdit={pendingEdit?.field === "blockedDomains" ? pendingEdit : null}
+            preview={
+              bulkPreview && pendingEdit?.field === "blockedDomains" ? bulkPreview : null
+            }
+            onPreviewEdit={handleBulkPreview}
+            onApplyEdit={handleBulkApply}
+            onRevertEdit={handleBulkRevert}
+            moveTargets={[
+              { field: "allowedDomains", label: "Allowed domains" },
+            ]}
+          />
+          <DestinationListEditor
+            field="allowedTools"
+            label="Allowed tools"
+            values={textToList(allowedTools)}
+            selected={bulkSelections.allowedTools}
+            onSelectionChange={(next) => {
+              handleBulkRevert();
+              setBulkSelections((prev) => ({ ...prev, allowedTools: next }));
+            }}
+            disabled={writeDisabled}
+            pendingEdit={pendingEdit?.field === "allowedTools" ? pendingEdit : null}
+            preview={
+              bulkPreview && pendingEdit?.field === "allowedTools" ? bulkPreview : null
+            }
+            onPreviewEdit={handleBulkPreview}
+            onApplyEdit={handleBulkApply}
+            onRevertEdit={handleBulkRevert}
+            moveTargets={[
+              { field: "blockedTools", label: "Blocked tools" },
+            ]}
+          />
+          <DestinationListEditor
+            field="blockedTools"
+            label="Blocked tools"
+            values={textToList(blockedTools)}
+            selected={bulkSelections.blockedTools}
+            onSelectionChange={(next) => {
+              handleBulkRevert();
+              setBulkSelections((prev) => ({ ...prev, blockedTools: next }));
+            }}
+            disabled={writeDisabled}
+            pendingEdit={pendingEdit?.field === "blockedTools" ? pendingEdit : null}
+            preview={
+              bulkPreview && pendingEdit?.field === "blockedTools" ? bulkPreview : null
+            }
+            onPreviewEdit={handleBulkPreview}
+            onApplyEdit={handleBulkApply}
+            onRevertEdit={handleBulkRevert}
+            moveTargets={[
+              { field: "allowedTools", label: "Allowed tools" },
+            ]}
+          />
+
+        </section>
+      </details>
 
       <PolicyConflicts
         conflicts={listConflicts}
