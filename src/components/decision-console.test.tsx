@@ -176,6 +176,8 @@ function renderExecutableStep() {
   states[QUOTE_EXPIRES_AT] = new Date(Date.now() + 60_000).toISOString();
   states[UNSIGNED_XDR_SLOT] = UNSIGNED_XDR;
   states[SIGNED_XDR_SLOT] = UNSIGNED_XDR;
+  refs[0] = { current: false };
+  refs[1] = { current: false };
   return renderConsole();
 }
 
@@ -347,5 +349,37 @@ describe("DecisionConsole allowance estimate", () => {
     const click = findClickable(renderConsole(), "Run evaluation")!.props!.onClick as () => Promise<void>;
     await click();
     expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/api/decision"]);
+  });
+});
+
+describe("DecisionConsole quote expiry and single submit", () => {
+  it("discards a signature when the quote is already expired", async () => {
+    renderExecutableStep();
+    states[QUOTE_EXPIRES_AT] = new Date(Date.now() - 1000).toISOString();
+    renderConsole();
+
+    freighter.signTransaction.mockResolvedValue({ signedTxXdr: "AAAA-signed-envelope", signerAddress: "" });
+    const signButton = findClickable(renderConsole(), "Sign & submit");
+    (signButton!.props!.onClick as () => void)();
+    await flush();
+
+    expect(freighter.signTransaction).not.toHaveBeenCalled();
+    expect(states[SIGNED_XDR_SLOT]).not.toBe("AAAA-signed-envelope");
+  });
+
+  it("submits a signed quote only once even when submit is retried", async () => {
+    renderExecutableStep();
+    states[SIGNED_XDR_SLOT] = "AAAA-signed-envelope";
+    renderConsole();
+
+    const firstButton = findClickable(renderConsole(), "Sign & submit");
+    (firstButton!.props!.onClick as () => void)();
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const secondButton = findClickable(renderConsole(), "Sign & submit");
+    (secondButton!.props!.onClick as () => void)();
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

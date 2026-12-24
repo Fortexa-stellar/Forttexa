@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  estimateSpendableBalance,
   parseXlmNumberToStroops,
   parseXlmToStroops,
   remainingCountBudget,
@@ -9,6 +10,70 @@ import {
   STROOPS_PER_XLM,
   toNearestStroops,
 } from "@/lib/stellar/stroops";
+
+describe("estimateSpendableBalance", () => {
+  it("uses exact reserves and reports negative remainder", () => {
+    const estimate = estimateSpendableBalance({
+      balanceStroops: "30000000",
+      baseReserveStroops: "5000000",
+      subentries: 1,
+      sponsoring: 0,
+      sponsored: 0,
+      buyingLiabilitiesStroops: "1000000",
+      sellingLiabilitiesStroops: "2000000",
+      paymentStroops: "5000000",
+      feeStroops: "100",
+    });
+    expect(estimate.available).toBe(true);
+    if (!estimate.available) return;
+    expect(estimate.reserveStroops).toBe(15000000n);
+    expect(estimate.spendableStroops).toBe(13000000n);
+    expect(estimate.remainderStroops).toBe(7999900n);
+  });
+
+  it("includes pending liabilities and stale/missing states", () => {
+    const pending = estimateSpendableBalance({
+      balanceStroops: "10000000",
+      baseReserveStroops: "5000000",
+      subentries: 0,
+      sponsoring: 0,
+      sponsored: 0,
+      buyingLiabilitiesStroops: "3000000",
+      sellingLiabilitiesStroops: "4000000",
+      paymentStroops: "1000000",
+      feeStroops: "100",
+    });
+    expect(pending.available).toBe(true);
+    if (pending.available) {
+      expect(pending.buyingLiabilitiesStroops).toBe(3000000n);
+      expect(pending.sellingLiabilitiesStroops).toBe(4000000n);
+    }
+    expect(estimateSpendableBalance({
+      balanceStroops: "10000000",
+      baseReserveStroops: null,
+      subentries: 0,
+      sponsoring: 0,
+      sponsored: 0,
+      buyingLiabilitiesStroops: "0",
+      sellingLiabilitiesStroops: "0",
+      paymentStroops: "1000000",
+      feeStroops: "100",
+    })).toEqual({ available: false, reason: "missing_input", stale: false });
+    expect(estimateSpendableBalance({
+      balanceStroops: "10000000",
+      baseReserveStroops: "5000000",
+      subentries: 0,
+      sponsoring: 0,
+      sponsored: 0,
+      buyingLiabilitiesStroops: "0",
+      sellingLiabilitiesStroops: "0",
+      paymentStroops: "1000000",
+      feeStroops: "100",
+      fetchedAt: "2020-01-01T00:00:00Z",
+      nowMs: Date.parse("2020-01-01T00:02:00Z"),
+    })).toEqual({ available: false, reason: "stale", stale: true });
+  });
+});
 
 function stroopsOf(value: string): bigint {
   const parsed = parseXlmToStroops(value);

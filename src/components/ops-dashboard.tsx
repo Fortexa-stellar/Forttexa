@@ -15,6 +15,22 @@ import {
 } from "@/lib/observability/metric-intervals";
 import { SubmitLeasePanel } from "@/components/submit-lease-panel";
 import type { MetricsSnapshot, OpsCounters } from "@/lib/observability/metrics";
+import {
+  ANALYZER_AVAILABILITY_WINDOWS,
+  DEFAULT_ANALYZER_AVAILABILITY_WINDOW,
+  type AnalyzerAvailabilitySummary,
+} from "@/lib/ops/analyzer-availability";
+
+type AnalyzerAvailabilityResponse = {
+  summary?: AnalyzerAvailabilitySummary;
+  error?: string;
+};
+
+function formatWindowLabel(minutes: number) {
+  if (minutes < 60) return `${minutes} min`;
+  if (minutes < 1440) return `${minutes / 60} h`;
+  return `${minutes / 1440} d`;
+}
 
 type BlocklistHealth = {
   configured: boolean;
@@ -160,6 +176,50 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
   const [txLoading, setTxLoading] = useState(true);
   const [integrityLoading, setIntegrityLoading] = useState(true);
   const [metricIntervals, setMetricIntervals] = useState<MetricIntervalState>(INITIAL_METRIC_INTERVALS);
+  const [recentSort, setRecentSort] = useState<{ key: "route" | "count" | "errorRate"; ascending: boolean }>({
+    key: "errorRate",
+    ascending: false,
+  });
+
+  // Analyzer availability state appended after existing hooks so hook slots stay stable.
+  const [analyzerSummary, setAnalyzerSummary] = useState<AnalyzerAvailabilitySummary | null>(null);
+  const [analyzerError, setAnalyzerError] = useState<string | null>(null);
+  const [analyzerLoading, setAnalyzerLoading] = useState(true);
+  const [analyzerWindow, setAnalyzerWindow] = useState<number>(
+    DEFAULT_ANALYZER_AVAILABILITY_WINDOW,
+  );
+
+  async function loadAnalyzerAvailability(windowMinutes: number) {
+    setAnalyzerLoading(true);
+    try {
+      const response = await fetch(`/api/audit/analyzer-availability?window=${windowMinutes}`, {
+        cache: "no-store",
+      });
+      if (response.status === 403) {
+        throw new Error("Operator role required to view analyzer availability.");
+      }
+      if (!response.ok) {
+        throw new Error("Failed to load analyzer availability.");
+      }
+      const payload = (await response.json().catch(() => ({}))) as AnalyzerAvailabilityResponse;
+      if (!payload.summary) {
+        throw new Error(payload.error ?? "Failed to load analyzer availability.");
+      }
+      setAnalyzerSummary(payload.summary);
+      setAnalyzerError(null);
+    } catch (loadError) {
+      setAnalyzerError(
+        loadError instanceof Error ? loadError.message : "Failed to load analyzer availability.",
+      );
+    } finally {
+      setAnalyzerLoading(false);
+    }
+  }
+
+  function handleAnalyzerWindowChange(nextWindow: number) {
+    setAnalyzerWindow(nextWindow);
+    void loadAnalyzerAvailability(nextWindow);
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -304,6 +364,8 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
 
     void loadCore();
     void loadIntegrity();
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- initial analyzer summary fetch on mount
+    void loadAnalyzerAvailability(DEFAULT_ANALYZER_AVAILABILITY_WINDOW);
     const interval = window.setInterval(() => {
       void loadCore();
       void loadIntegrity();
@@ -328,6 +390,24 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
   // Allow/deny, rate-limit and submit-failure totals are read straight off the
   // metrics snapshot. They are never recomputed from the audit table.
   const counters = useMemo(() => readCounters(metrics), [metrics]);
+  const sortedRecent = useMemo(() => {
+    const rows = [...((metrics as MetricsResponse | null)?.recent ?? [])];
+    return rows.sort((left, right) => {
+      const comparison =
+        recentSort.key === "route"
+          ? `${left.method} ${left.route}`.localeCompare(`${right.method} ${right.route}`)
+          : left[recentSort.key] - right[recentSort.key];
+      return recentSort.ascending ? comparison : -comparison;
+    });
+  }, [metrics, recentSort]);
+
+  function toggleRecentSort(key: "route" | "count" | "errorRate") {
+    setRecentSort((current) =>
+      current.key === key
+        ? { key, ascending: !current.ascending }
+        : { key, ascending: key === "route" },
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -378,6 +458,100 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
       </section>
 
       <SubmitLeasePanel />
+
+      <div className="space-y-3" data-testid="ops-analyzer-availability">
+        <Card>
+          <CardHeader>
+            <CardTitle>Analyzer availability</CardTitle>
+            <CardDescription>
+              Recent decisions grouped into equal time buckets. Aggregate counts only — no entry or
+              account identifiers.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-2 text-sm text-[hsl(var(--muted-foreground))]">
+                Window
+                <select
+                  value={analyzerWindow}
+                  disabled={analyzerLoading}
+                  data-testid="analyzer-window-select"
+                  onChange={(event) => handleAnalyzerWindowChange(Number(event.target.value))}
+                  className="rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] px-2 py-1 text-sm"
+                >
+                  {ANALYZER_AVAILABILITY_WINDOWS.map((minutes) => (
+                    <option key={minutes} value={minutes}>
+                      {formatWindowLabel(minutes)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="button"
+                onClick={() => void loadAnalyzerAvailability(analyzerWindow)}
+                disabled={analyzerLoading}
+                data-testid="analyzer-retry"
+                className="rounded-md border border-[hsl(var(--border))] px-3 py-1 text-sm disabled:opacity-50"
+              >
+                {analyzerLoading ? "Refreshing..." : "Retry"}
+              </button>
+            </div>
+
+            {analyzerError ? (
+              <p role="alert" className="text-sm text-red-300" data-testid="analyzer-error">
+                {analyzerError}
+              </p>
+            ) : null}
+
+            {analyzerSummary ? (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm" data-testid="analyzer-availability-table">
+                  <thead>
+                    <tr className="text-xs uppercase tracking-wider text-[hsl(var(--muted-foreground))]">
+                      <th className="py-1 pr-3">Bucket</th>
+                      <th className="py-1 pr-3">Healthy</th>
+                      <th className="py-1 pr-3">Degraded</th>
+                      <th className="py-1 pr-3">Unknown</th>
+                      <th className="py-1 pr-3">Total</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {analyzerSummary.buckets.map((bucket, index) => (
+                      <tr
+                        key={bucket.start}
+                        data-testid={`analyzer-bucket-${index}`}
+                        className="border-t border-[hsl(var(--border))]"
+                      >
+                        <td className="py-1 pr-3 font-mono text-xs">
+                          {formatShortTime(bucket.start)} – {formatShortTime(bucket.end)}
+                        </td>
+                        <td className="py-1 pr-3">{bucket.healthy}</td>
+                        <td className="py-1 pr-3">{bucket.degraded}</td>
+                        <td className="py-1 pr-3">{bucket.unknown}</td>
+                        <td className="py-1 pr-3">{bucket.total}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="border-t border-[hsl(var(--border))] font-semibold">
+                      <td className="py-1 pr-3">Total</td>
+                      <td className="py-1 pr-3">{analyzerSummary.totals.healthy}</td>
+                      <td className="py-1 pr-3">{analyzerSummary.totals.degraded}</td>
+                      <td className="py-1 pr-3">{analyzerSummary.totals.unknown}</td>
+                      <td className="py-1 pr-3">{analyzerSummary.totals.total}</td>
+                    </tr>
+                  </tfoot>
+                </table>
+                <p className="mt-2 text-xs text-[hsl(var(--muted-foreground))]">
+                  Empty buckets are shown explicitly with zero counts.
+                </p>
+              </div>
+            ) : analyzerLoading ? (
+              <p className="text-sm text-[hsl(var(--muted-foreground))]">Loading analyzer availability...</p>
+            ) : null}
+          </CardContent>
+        </Card>
+      </div>
 
       <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         <Card>
@@ -540,6 +714,45 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
       </section>
 
       <section className="grid gap-4 lg:grid-cols-5">
+        <Card className="lg:col-span-5">
+          <CardHeader>
+            <CardTitle>Recent Route Errors</CardTitle>
+            <CardDescription>Normalized route and response class · rolling 60-second window</CardDescription>
+          </CardHeader>
+          <CardContent>
+            {sortedRecent.length === 0 ? (
+              <p className="text-sm text-[hsl(var(--muted-foreground))]">No traffic in the recent 60-second window.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm" data-testid="recent-error-table">
+                  <thead className="text-xs uppercase text-[hsl(var(--muted-foreground))]">
+                    <tr>
+                      <th className="p-2"><button type="button" onClick={() => toggleRecentSort("route")}>Route</button></th>
+                      <th className="p-2">Class</th>
+                      <th className="p-2"><button type="button" onClick={() => toggleRecentSort("count")}>Requests</button></th>
+                      <th className="p-2">Errors</th>
+                      <th className="p-2"><button type="button" onClick={() => toggleRecentSort("errorRate")}>Error rate</button></th>
+                      <th className="p-2">State</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sortedRecent.map((row) => (
+                      <tr key={`${row.method}:${row.route}:${row.responseClass}`} className="border-t border-[hsl(var(--border))]">
+                        <td className="p-2 font-mono">{row.method} {row.route}</td>
+                        <td className="p-2">{row.responseClass}</td>
+                        <td className="p-2">{row.count}</td>
+                        <td className="p-2">{row.errors}</td>
+                        <td className="p-2">{formatPct(row.errorRate)}</td>
+                        <td className="p-2">{row.count === 0 ? "Idle — no traffic" : "Traffic observed"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
         <Card className="lg:col-span-3">
           <CardHeader>
             <CardTitle>Traffic Trend</CardTitle>

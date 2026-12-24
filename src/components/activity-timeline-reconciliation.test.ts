@@ -13,6 +13,8 @@ vi.mock("react", async () => {
   const original = await vi.importActual<typeof import("react")>("react");
   return {
     ...original,
+    useCallback: (cb: unknown) => cb,
+    useEffect: () => {},
     useState: (initialValue: unknown) => {
       const index = hookIndex;
       hookIndex += 1;

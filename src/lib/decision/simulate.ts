@@ -1,5 +1,7 @@
 import { evaluateDecision, type PaymentComparison } from "@/lib/decision/engine";
+import { readCapStroops, readAmountStroops } from "@/lib/policy/engine";
 import { demoScenarios } from "@/lib/scenarios/seed";
+import { stroopsToXlmString } from "@/lib/stellar/stroops";
 import type {
   AgentAction,
   AuditEntry,
@@ -276,4 +278,219 @@ export async function simulateSampleCase(
   }
 
   return { perVersion, transitions };
+}
+
+// ── Spending limit boundary cases (issue #94) ────────────────────────────────
+
+export type SpendingLimitBoundaryLimitKind = "perTx" | "dailyRemaining";
+export type SpendingLimitBoundaryRelation = "below" | "at" | "above";
+
+export interface SpendingLimitBoundarySource {
+  limit: SpendingLimitBoundaryLimitKind;
+  relation: SpendingLimitBoundaryRelation;
+  /** Limit this source belongs to, in stroops. */
+  limitStroops: string;
+  /** True when "one stroop below" was clamped to zero (zero headroom). */
+  clampedToZero: boolean;
+}
+
+export interface SpendingLimitBoundaryCase extends SimulationInputCase {
+  amountStroops: string;
+  amountXLM: string;
+  /** Every limit/relation that produced this exact amount (deduplicated). */
+  sources: SpendingLimitBoundarySource[];
+  /** True when the remaining daily headroom is zero or negative. */
+  zeroHeadroom: boolean;
+  /** Expected spending-limit trigger codes for this amount. */
+  expectedTriggerCodes: string[];
+  /** True when more than one limit/relation produced this exact amount. */
+  duplicateBoundary: boolean;
+}
+
+export interface SpendingLimitBoundaryLimits {
+  perTxCapStroops: string;
+  dailyCapStroops: string;
+  spentStroops: string;
+  remainingDailyStroops: string;
+  zeroHeadroom: boolean;
+}
+
+export interface SpendingLimitBoundaryReport {
+  usage: DailyUsage;
+  proposedPolicy: PolicyConfig;
+  limits: SpendingLimitBoundaryLimits;
+  cases: SpendingLimitBoundaryCase[];
+  simulation: SimulationReport;
+}
+
+function requireStroops(value: bigint | null, label: string): bigint {
+  if (value === null) {
+    throw new Error(`${label} is not an exact stroop amount.`);
+  }
+  return value;
+}
+
+function amountToActionNumber(stroops: bigint): number {
+  return Number(stroopsToXlmString(stroops));
+}
+
+/**
+ * Generates one-stroop-below/at/above cases for the proposed per-transaction
+ * cap and the remaining daily limit, using a fixed usage snapshot.
+ *
+ * Amounts are computed as bigint stroops, never floating point. Boundaries are
+ * deduplicated by exact amount; overlapping limits stay explicit through the
+ * `sources` list. Zero remaining headroom clamps "below" to zero instead of
+ * producing a negative amount and flags `zeroHeadroom`.
+ */
+export function generateSpendingLimitBoundaryCases(params: {
+  proposedPolicy: PolicyConfig;
+  usage: DailyUsage;
+}): { limits: SpendingLimitBoundaryLimits; cases: SpendingLimitBoundaryCase[] } {
+  const { proposedPolicy, usage } = params;
+
+  const perTxCapStroops = requireStroops(
+    readCapStroops(proposedPolicy.perTxCapXLM, proposedPolicy.perTxCapStroops),
+    "perTxCapXLM",
+  );
+  const dailyCapStroops = requireStroops(
+    readCapStroops(proposedPolicy.dailyCapXLM, proposedPolicy.dailyCapStroops),
+    "dailyCapXLM",
+  );
+  const spentStroops = requireStroops(
+    readAmountStroops(usage.spentXLM),
+    "usage.spentXLM",
+  );
+
+  const rawRemaining = dailyCapStroops - spentStroops;
+  const zeroHeadroom = rawRemaining <= 0n;
+  const remainingDailyStroops = zeroHeadroom ? 0n : rawRemaining;
+
+  const limits: SpendingLimitBoundaryLimits = {
+    perTxCapStroops: perTxCapStroops.toString(),
+    dailyCapStroops: dailyCapStroops.toString(),
+    spentStroops: spentStroops.toString(),
+    remainingDailyStroops: remainingDailyStroops.toString(),
+    zeroHeadroom,
+  };
+
+  const byAmount = new Map<
+    string,
+    { amountStroops: bigint; sources: SpendingLimitBoundarySource[] }
+  >();
+
+  const limitEntries: Array<{
+    kind: SpendingLimitBoundaryLimitKind;
+    limitStroops: bigint;
+  }> = [
+    { kind: "perTx", limitStroops: perTxCapStroops },
+    { kind: "dailyRemaining", limitStroops: remainingDailyStroops },
+  ];
+
+  const offsets: Array<{ relation: SpendingLimitBoundaryRelation; delta: bigint }> = [
+    { relation: "below", delta: -1n },
+    { relation: "at", delta: 0n },
+    { relation: "above", delta: 1n },
+  ];
+
+  for (const { kind, limitStroops } of limitEntries) {
+    for (const { relation, delta } of offsets) {
+      const rawAmount = limitStroops + delta;
+      const clampedToZero = rawAmount < 0n;
+      const amountStroops = clampedToZero ? 0n : rawAmount;
+      const key = amountStroops.toString();
+      const source: SpendingLimitBoundarySource = {
+        limit: kind,
+        relation,
+        limitStroops: limitStroops.toString(),
+        clampedToZero,
+      };
+
+      const existing = byAmount.get(key);
+      if (existing) {
+        existing.sources.push(source);
+      } else {
+        byAmount.set(key, { amountStroops, sources: [source] });
+      }
+    }
+  }
+
+  const sortedAmounts = [...byAmount.values()].sort((left, right) =>
+    left.amountStroops < right.amountStroops
+      ? -1
+      : left.amountStroops > right.amountStroops
+        ? 1
+        : 0,
+  );
+
+  const allowedDomain = proposedPolicy.allowedDomains[0] ?? "api.safe-research.ai";
+  const allowedTool = proposedPolicy.allowedTools[0] ?? "research-pro";
+
+  const cases: SpendingLimitBoundaryCase[] = sortedAmounts.map(({ amountStroops, sources }) => {
+    const amountXLM = stroopsToXlmString(amountStroops);
+    const expectedTriggerCodes: string[] = [];
+    if (amountStroops > perTxCapStroops) {
+      expectedTriggerCodes.push("PER_TX_CAP_EXCEEDED");
+    }
+    if (spentStroops + amountStroops > dailyCapStroops) {
+      expectedTriggerCodes.push("DAILY_CAP_EXCEEDED");
+    }
+
+    const relationSummary = sources
+      .map((source) => {
+        const label = source.limit === "perTx" ? "per-tx" : "daily-remaining";
+        const suffix = source.clampedToZero ? " (clamped to zero)" : "";
+        return `${source.relation} ${label}${suffix}`;
+      })
+      .join(", ");
+
+    const id = `boundary:${amountStroops.toString()}`;
+    return {
+      id,
+      label: `Boundary ${amountXLM} XLM (${relationSummary})`,
+      source: "scenario",
+      action: {
+        id: `action-${id}`,
+        name: `Spending limit boundary ${amountXLM} XLM`,
+        kind: "api_payment",
+        target: "boundary:spending-limit",
+        domain: allowedDomain,
+        amountXLM: amountToActionNumber(amountStroops),
+        tool: allowedTool,
+      },
+      amountStroops: amountStroops.toString(),
+      amountXLM,
+      sources,
+      zeroHeadroom,
+      expectedTriggerCodes,
+      duplicateBoundary: sources.length > 1,
+    };
+  });
+
+  return { limits, cases };
+}
+
+/**
+ * Evaluates the generated boundary cases through the existing simulation
+ * engine with one fixed usage snapshot. Read-only and offline: it never saves
+ * policy, consumes usage, or builds/submits a transaction.
+ */
+export async function simulateSpendingLimitBoundaries(params: {
+  currentPolicy: PolicyConfig;
+  proposedPolicy: PolicyConfig;
+  usage: DailyUsage;
+}): Promise<SpendingLimitBoundaryReport> {
+  const { currentPolicy, proposedPolicy, usage } = params;
+  const { limits, cases } = generateSpendingLimitBoundaryCases({
+    proposedPolicy,
+    usage,
+  });
+  const simulation = await simulatePolicyChange({
+    currentPolicy,
+    proposedPolicy,
+    cases,
+    usage,
+  });
+
+  return { usage, proposedPolicy, limits, cases, simulation };
 }

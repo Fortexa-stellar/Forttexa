@@ -34,6 +34,7 @@ vi.mock("react", async () => {
       return refs[index];
     },
     useCallback: (callback: unknown) => callback,
+    useMemo: (factory: () => unknown) => factory(),
   };
 });
 

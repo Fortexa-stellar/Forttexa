@@ -22,6 +22,13 @@ revision to restore. Neither revision is activated by the comparison.
 - Both revisions are evaluated against **one** in-flight snapshot for the
   authenticated account (`listAuditEntries(userId)`). Submitting entries are
   already excluded because a payment with `stellarTxHash` is not in flight.
+- Pending payments are checked against each user's daily usage. An allowed
+  payment already added its amount and one tool call to daily usage when the
+  decision was taken. Before evaluation, the check subtracts only that
+  payment's own amount and one tool call, then the policy engine adds the
+  payment once. Prior spending plus the pending payment is compared to the
+  candidate cap, so prior spending is kept and the payment is not counted
+  twice. Preview and the live rollback route both use this check.
 - Conflicts carry only the existing redacted fields: `paymentId`, `ruleIds`,
   `reasonCode`. No destination, domain, memo or amount is returned.
 - Results are ordered by `paymentId` so repeated runs are stable.

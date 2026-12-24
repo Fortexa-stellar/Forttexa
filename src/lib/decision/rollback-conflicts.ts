@@ -1,7 +1,12 @@
-import { evaluatePolicy } from "@/lib/policy/engine";
-import { listAllAuditEntriesByUser, listAuditEntries } from "@/lib/storage/audit-store";
+import { evaluatePolicy, readAmountStroops } from "@/lib/policy/engine";
+import { stroopsToXlmString, toNearestStroops } from "@/lib/stellar/stroops";
+import {
+  getDailyUsage,
+  listAllAuditEntriesByUser,
+  listAuditEntries,
+} from "@/lib/storage/audit-store";
 import { getPolicyVersionByNumber } from "@/lib/storage/policy-store";
-import type { AuditEntry, DailyUsage, PolicyConfig } from "@/lib/types/domain";
+import type { AgentAction, AuditEntry, DailyUsage, PolicyConfig } from "@/lib/types/domain";
 
 export type RollbackConflictReason = "ROLLBACK_WOULD_BLOCK" | "ROLLBACK_WOULD_REQUIRE_APPROVAL";
 
@@ -15,7 +20,27 @@ export interface RollbackConflict {
   reasonCode: RollbackConflictReason;
 }
 
-const IN_FLIGHT_USAGE: DailyUsage = { spentXLM: 0, toolCalls: 0, lastUpdated: new Date(0).toISOString() };
+const ZERO_USAGE: DailyUsage = { spentXLM: 0, toolCalls: 0, lastUpdated: new Date(0).toISOString() };
+
+/**
+ * Daily usage before one pending payment, without its own consumption.
+ * An allowed payment already increased the user's daily usage when the
+ * decision was taken. The policy engine adds the payment amount and one tool
+ * call again, so subtract this payment's own share first: prior spending stays,
+ * and the pending payment is counted exactly once.
+ */
+export function usageBeforePendingPayment(usage: DailyUsage, action: AgentAction): DailyUsage {
+  const spentStroops = toNearestStroops(usage.spentXLM);
+  const paymentStroops = readAmountStroops(action.amountXLM);
+  const priorStroops =
+    paymentStroops !== null && spentStroops > paymentStroops ? spentStroops - paymentStroops : 0n;
+
+  return {
+    spentXLM: Number(stroopsToXlmString(priorStroops)),
+    toolCalls: Math.max(0, usage.toolCalls - 1),
+    lastUpdated: usage.lastUpdated,
+  };
+}
 
 /** An allow that authorized a payment which has not been submitted yet. */
 export function isInFlightAllow(entry: AuditEntry): boolean {
@@ -30,18 +55,25 @@ export function isInFlightAllow(entry: AuditEntry): boolean {
  * The single conflict check shared by rollback preview and rollback.
  * Pure and read-only: evaluates each in-flight allow against the candidate
  * policy and lists the ones it would block or send back to approval.
- * Usage is not re-applied because the payment was already counted when allowed.
+ * The supplied daily usage must already include the pending payment, as the
+ * decision route consumed it when the payment was allowed. Only the payment's
+ * own amount and one tool call are removed before evaluation, so prior
+ * spending is kept and the pending payment is counted once.
  */
 export function findRollbackConflicts(params: {
   candidatePolicy: PolicyConfig;
   entries: AuditEntry[];
+  usage?: DailyUsage;
 }): RollbackConflict[] {
   const conflicts: RollbackConflict[] = [];
 
   for (const entry of params.entries) {
     if (!isInFlightAllow(entry)) continue;
 
-    const evaluation = evaluatePolicy(entry.action, params.candidatePolicy, IN_FLIGHT_USAGE);
+    const usage = params.usage
+      ? usageBeforePendingPayment(params.usage, entry.action)
+      : ZERO_USAGE;
+    const evaluation = evaluatePolicy(entry.action, params.candidatePolicy, usage);
     if (!evaluation.hardBlock && !evaluation.requireApproval) continue;
 
     conflicts.push({
@@ -57,7 +89,22 @@ export function findRollbackConflicts(params: {
 /** Load every in-flight allow and run the shared conflict check. Never writes. */
 export async function collectRollbackConflicts(candidatePolicy: PolicyConfig): Promise<RollbackConflict[]> {
   const byUser = await listAllAuditEntriesByUser();
-  return findRollbackConflicts({ candidatePolicy, entries: Object.values(byUser).flat() });
+  const userIds = Object.keys(byUser);
+  const usageByUser = new Map(
+    await Promise.all(
+      userIds.map(async (userId) => [userId, await getDailyUsage(userId)] as const),
+    ),
+  );
+
+  return userIds
+    .flatMap((userId) =>
+      findRollbackConflicts({
+        candidatePolicy,
+        entries: byUser[userId] ?? [],
+        usage: usageByUser.get(userId),
+      }),
+    )
+    .sort((a, b) => a.paymentId.localeCompare(b.paymentId));
 }
 
 /** How one payment reference changed between the base and candidate revisions. */
@@ -131,15 +178,18 @@ export function compareRollbackConflicts(params: {
   basePolicy: PolicyConfig;
   candidatePolicy: PolicyConfig;
   entries: AuditEntry[];
+  usage?: DailyUsage;
 }): RollbackConflictComparison {
   // Same snapshot feeds both evaluations: no second read, no write.
   const baseConflicts = findRollbackConflicts({
     candidatePolicy: params.basePolicy,
     entries: params.entries,
+    usage: params.usage,
   });
   const candidateConflicts = findRollbackConflicts({
     candidatePolicy: params.candidatePolicy,
     entries: params.entries,
+    usage: params.usage,
   });
 
   const baseById = new Map(baseConflicts.map((conflict) => [conflict.paymentId, conflict]));
@@ -240,7 +290,10 @@ export async function collectRollbackConflictComparison(params: {
   >;
 
   // One account-scoped in-flight snapshot shared by both evaluations.
-  const entries = await listAuditEntries(params.userId);
+  const [entries, usage] = await Promise.all([
+    listAuditEntries(params.userId),
+    getDailyUsage(params.userId),
+  ]);
 
   return {
     status: "ok",
@@ -250,6 +303,7 @@ export async function collectRollbackConflictComparison(params: {
       basePolicy: base.entry.policy,
       candidatePolicy: candidate.entry.policy,
       entries,
+      usage,
     }),
   };
 }

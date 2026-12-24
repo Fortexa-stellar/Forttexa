@@ -155,6 +155,7 @@ Fortexa currently does **not perform server-side signing or private-key custody*
 - Operators can forcefully revoke a compromised or stale session mapping via `DELETE /api/auth/wallet/revoke`. This deterministically removes the mapping from storage, requiring the user to reconnect their wallet.
 - Manual arbitrary wallet assignment in UI is removed.
 - `/api/stellar/balance` auto-syncs missing wallet mapping from session when possible.
+- Failed balance reads return a normalized Horizon category with a typed recovery action; the wallet card keeps the last successful observation separate from the current error and never retries a payment. See [docs/wallet-horizon-recovery.md](docs/wallet-horizon-recovery.md).
 
 ---
 
@@ -218,6 +219,10 @@ Expected sanitized export:
 
 See `src/lib/decision/batch-preflight.ts` and `src/components/batch-preflight-panel.tsx`.
 
+### 6.1c Policy Draft Recovery
+
+Unsaved policy edits are recovered after navigation or reload from a versioned `sessionStorage` draft scoped to the signed-in account and baseline revision. The editor offers a validated diff with explicit Restore and Discard controls, lists stale drafts from older revisions separately, clears drafts on sign-out or successful save, and keeps editing available when storage is blocked. Restoring a draft recomputes the allow/block conflict diagnostics and never restores a draft from another account. See [docs/policy-draft-recovery.md](docs/policy-draft-recovery.md) for a reproducible example.
+
 ### 6.2 Signed XDR Payment Path
 
 1. Evaluate action in `/console` with a **payment quote** (`paymentQuoteInput`: destination, optional memo, network). On `APPROVE`/`WARN`, Fortexa stores an immutable `paymentQuote` on the audit entry.
@@ -256,6 +261,7 @@ Additional behavior:
 - Each decision has a stable deep link (`/activity?entry=<id>`) backed by the user-scoped `GET /api/audit/{id}` lookup; see [docs/audit-deep-links.md](docs/audit-deep-links.md).
 - Export endpoint supports `mine` and `all` scopes in JSON/CSV.
 - The activity timeline can reconcile a submitted payment against Stellar Testnet on demand via `GET /api/stellar/transaction-status?auditEntryId=…`. The lookup is read-only, resolves the transaction hash from the caller's own audit entry (never from the request), and reports one of `confirmed`, `unsuccessful`, `not_found`, or `unavailable`. It never submits or re-submits a transaction.
+- `/activity` keeps the bounded UTC decision-summary window with selected-cell drill-down, and adds a server-side spending comparison across two equal adjacent UTC windows with exact per-asset totals, duplicate-reference handling, incomplete-record counts and an accessible table. See [docs/activity-spending-comparison.md](docs/activity-spending-comparison.md).
 
 ### Hash chain integrity
 
@@ -447,6 +453,16 @@ Run the standalone demo runner (prints expected vs actual for every seeded scena
 ```bash
 npm run demo:scenarios
 ```
+
+### Offline policy export comparison
+
+Compare two exported policy files against the seeded scenarios without a database, network, or wallet. The comparison uses the shared export parser, seeded scenario cases, and simulation engine with a documented fixed clock (`2026-01-15T12:00:00.000Z`) and usage snapshot (`spentXLM=42`, `toolCalls=2`).
+
+```bash
+npm run policy:compare -- --baseline baseline-export.json --candidate candidate-export.json --json --fail-on-change
+```
+
+Options: `--json` prints only the deterministic JSON report (scenario IDs, before/after outcomes, changed rule codes, and changed policy rule fields); `--fail-on-change` exits `1` when any scenario decision changes. Exit codes: `0` success/no change, `1` decision change with `--fail-on-change`, `2` input error. Output never includes file contents or wallet details.
 
 ### Replaying daily spend offline
 
@@ -889,6 +905,8 @@ Common Stellar Horizon failures during the signed payment flow:
 - **`tx_insufficient_fee`**: The provided fee is below the current network minimum. Increase the base fee.
 - **`op_no_destination`**: The destination account does not exist on the network. Verify the destination address.
 - **`op_underfunded`**: Your source wallet lacks the XLM necessary to complete the payment and satisfy the network base reserve.
+
+For wallet balance refresh failures, rate limits and offline recovery, see [docs/wallet-horizon-recovery.md](docs/wallet-horizon-recovery.md).
 
 ---
 

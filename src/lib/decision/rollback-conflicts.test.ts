@@ -6,7 +6,7 @@ import {
   isInFlightAllow,
 } from "@/lib/decision/rollback-conflicts";
 import { defaultPolicyConfig } from "@/lib/policy/engine";
-import type { AuditEntry, PolicyConfig } from "@/lib/types/domain";
+import type { AuditEntry, DailyUsage, PolicyConfig } from "@/lib/types/domain";
 
 const DESTINATION = "GDESTINATIONSHOULDNEVERAPPEARINTHECOMPARISON00000000000";
 
@@ -216,6 +216,48 @@ describe("compareRollbackConflicts", () => {
       resolved: { ROLLBACK_WOULD_BLOCK: 0, ROLLBACK_WOULD_REQUIRE_APPROVAL: 0 },
       changed: { ROLLBACK_WOULD_BLOCK: 0, ROLLBACK_WOULD_REQUIRE_APPROVAL: 0 },
     });
+  });
+
+  it("accounts for prior spending without counting the pending payment twice", () => {
+    const cappedPolicy: PolicyConfig = {
+      ...basePolicy,
+      allowedHours: undefined,
+      perTxCapXLM: 100,
+      dailyCapXLM: 100,
+    };
+    const pending = inFlightAllow("pay-pending", {}, { amountXLM: 20 });
+    const usageIncludingPending = (spentXLM: number): DailyUsage => ({
+      spentXLM,
+      toolCalls: 1,
+      lastUpdated: "2026-09-01T00:00:00.000Z",
+    });
+
+    // The payment alone (20) fits the 100 daily cap. Usage already includes
+    // this payment: 80 prior + 20 pending = 100, exactly at the cap.
+    // Counting the payment twice (100 + 20) would wrongly conflict.
+    expect(
+      findRollbackConflicts({
+        candidatePolicy: cappedPolicy,
+        entries: [pending],
+        usage: usageIncludingPending(100),
+      }),
+    ).toEqual([]);
+
+    // Same payment, but prior spending is now 90: 90 + 20 = 110 > 100.
+    // The payment still fits the cap alone, yet prior spending pushes it over.
+    expect(
+      findRollbackConflicts({
+        candidatePolicy: cappedPolicy,
+        entries: [pending],
+        usage: usageIncludingPending(110),
+      }),
+    ).toEqual([
+      {
+        paymentId: "pay-pending",
+        ruleIds: ["DAILY_CAP_EXCEEDED"],
+        reasonCode: "ROLLBACK_WOULD_REQUIRE_APPROVAL",
+      },
+    ]);
   });
 
   it("treats only unsubmitted allowed quotes with a payment as in flight", () => {
