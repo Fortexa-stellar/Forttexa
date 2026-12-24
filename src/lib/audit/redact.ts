@@ -53,10 +53,3 @@ export function redactSecrets<T extends { details: unknown }>(row: T): T {
     details: redactObject(row.details)
   };
 }
-export function redactAuditExportPayload<T>(rows: T): T {
-  return rows;
-}
-
-export function redactAuditExportEntriesByUser<T>(entries: T): T {
-  return entries;
-}

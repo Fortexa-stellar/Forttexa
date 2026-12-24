@@ -106,6 +106,7 @@ import { PolicyEditor } from "./policy-editor";
 import { PolicyConflicts } from "./policy-conflicts";
 import { POLICY_DRAFT_SCHEMA_VERSION, policyDraftStorageKey } from "@/lib/policy/draft-recovery";
 import type { PolicyValidationGate } from "@/lib/policy/activation";
+import type { SelectiveRestorePreview } from "@/lib/validation/diff";
 import type { PolicyConfig } from "@/lib/types/domain";
 
 const POLICY: PolicyConfig = {
@@ -272,6 +273,249 @@ const getStatus = () => states[STATUS_INDEX] as string;
 const getGate = () => states[VALIDATION_GATE_INDEX] as PolicyValidationGate;
 const getPolicy = () => states[0] as PolicyConfig | null;
 
+const HISTORICAL_POLICY: PolicyConfig = {
+  ...POLICY,
+  allowedDomains: ["legacy.example.com"],
+  allowedTools: ["legacy-tool"],
+  blockedTools: ["shadow-shell", "old-shell"],
+};
+
+const HISTORY_ENTRIES = [
+  { version: 2, updatedAt: "2026-09-30T00:00:00.000Z", updatedBy: "operator", policy: POLICY },
+  { version: 1, updatedAt: "2026-09-01T00:00:00.000Z", updatedBy: "operator", policy: HISTORICAL_POLICY },
+];
+
+function setupSelectiveFetch(options: {
+  history?: typeof HISTORY_ENTRIES;
+  currentPolicy?: PolicyConfig;
+  currentVersion?: number;
+  validate?: MockResponse;
+  policyPost?: MockResponse;
+} = {}) {
+  const currentPolicy = options.currentPolicy ?? POLICY;
+  const currentVersion = options.currentVersion ?? 2;
+
+  fetchMock.mockImplementation(async (url: string, init?: FetchInit) => {
+    const method = init?.method ?? "GET";
+
+    if (url === "/api/stellar/network-config") {
+      return { ok: true, status: 200, json: async () => ({ valid: true, fingerprint: "testnet" }) };
+    }
+
+    if (url === "/api/policy/validate" && method === "POST") {
+      const response = options.validate ?? { ok: true, status: 200, body: { valid: true, data: currentPolicy } };
+      return { ok: response.ok, status: response.status, json: async () => response.body };
+    }
+
+    if (url === "/api/policy" && method === "POST") {
+      const response = options.policyPost ?? { ok: false, status: 400, body: {} };
+      return { ok: response.ok, status: response.status, json: async () => response.body };
+    }
+
+    if (url === "/api/policy") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ policy: currentPolicy, updatedAt: "2026-09-30T00:00:00.000Z", version: currentVersion }),
+      };
+    }
+
+    if (url.startsWith("/api/policy/history")) {
+      return { ok: true, status: 200, json: async () => ({ entries: options.history ?? HISTORY_ENTRIES }) };
+    }
+
+    if (url.startsWith("/api/policy/rollback/preview")) {
+      throw new Error("Rollback preview should not be called in selective restore tests.");
+    }
+
+    throw new Error(`Unexpected fetch: ${method} ${url}`);
+  });
+}
+
+// Additional state slots appended after the existing PolicyEditor hooks.
+const RESTORE_VERSION_INDEX = 34;
+const RESTORE_SELECTED_INDEX = 35;
+const RESTORE_PREVIEW_INDEX = 36;
+const RESTORE_STATUS_INDEX = 37;
+
+function changeInput(tree: Tree | undefined, value: string) {
+  expect(tree).toBeDefined();
+  (tree!.props!.onChange as (event: { target: { value: string } }) => void)({ target: { value } });
+}
+
+function changeCheckbox(tree: Tree | undefined) {
+  expect(tree).toBeDefined();
+  (tree!.props!.onChange as () => void)();
+}
+
+async function loadEditorWithSelectiveFetch(options?: Parameters<typeof setupSelectiveFetch>[0]) {
+  setupSelectiveFetch(options);
+  renderEditor();
+  expect(mockEffectCb).not.toBeNull();
+  mockEffectCb!();
+  await flush();
+  return renderEditor();
+}
+
+describe("PolicyEditor selective restore (#96)", () => {
+  beforeEach(() => {
+    hookIndex = 0;
+    states.length = 0;
+    setters.length = 0;
+    mockEffectCb = null;
+    fetchMock.mockReset();
+    sessionState.loading = false;
+    sessionState.isOperator = true;
+  });
+
+  it("previews and applies restoring a single selected list onto the current baseline", async () => {
+    await loadEditorWithSelectiveFetch();
+
+    click(findByTestId(renderEditor(), "selective-restore-version-1"));
+    expect(states[RESTORE_VERSION_INDEX]).toBe(1);
+
+    // Deselect every changed list except allowedTools.
+    changeCheckbox(findByTestId(renderEditor(), "selective-restore-list-allowedDomains"));
+    changeCheckbox(findByTestId(renderEditor(), "selective-restore-list-blockedTools"));
+    click(findByTestId(renderEditor(), "preview-selective-restore"));
+
+    const preview = states[RESTORE_PREVIEW_INDEX] as SelectiveRestorePreview;
+    expect(preview).not.toBeNull();
+    expect(preview.draft.allowedTools).toEqual(["legacy-tool"]);
+    expect(preview.draft.allowedDomains).toEqual(POLICY.allowedDomains);
+    expect(preview.diff.changes.map((change) => change.path)).toEqual([
+      "allowedTools[legacy-tool]",
+      "allowedTools[research-pro]",
+    ]);
+
+    const tree = renderEditor();
+    const diffText = treeText(findByTestId(tree, "selective-restore-diff"));
+    expect(diffText).toContain("allowedTools[legacy-tool]");
+    expect(diffText).not.toContain("allowedDomains[legacy.example.com]");
+
+    click(findByTestId(tree, "apply-selective-restore"));
+    expect(states[3]).toBe("legacy-tool");
+    expect(states[1]).toBe("api.example.com");
+    expect(states[4]).toBe("shadow-shell");
+    expect(getGate().status).toBe("idle");
+    expect(policyPostCalls()).toHaveLength(0);
+  });
+
+  it("combines multiple selected lists into one draft preview", async () => {
+    await loadEditorWithSelectiveFetch();
+
+    click(findByTestId(renderEditor(), "selective-restore-version-1"));
+    expect(states[RESTORE_SELECTED_INDEX]).toEqual([
+      "allowedDomains",
+      "allowedTools",
+      "blockedTools",
+    ]);
+    click(findByTestId(renderEditor(), "preview-selective-restore"));
+
+    const preview = states[RESTORE_PREVIEW_INDEX] as SelectiveRestorePreview;
+    expect(preview.draft.allowedDomains).toEqual(["legacy.example.com"]);
+    expect(preview.draft.allowedTools).toEqual(["legacy-tool"]);
+    expect(preview.draft.blockedTools).toEqual(["shadow-shell", "old-shell"]);
+    expect(preview.draft.blockedDomains).toEqual(POLICY.blockedDomains);
+
+    const diffText = treeText(findByTestId(renderEditor(), "selective-restore-diff"));
+    expect(diffText).toContain("allowedDomains[legacy.example.com]");
+    expect(diffText).toContain("allowedTools[legacy-tool]");
+    expect(diffText).toContain("blockedTools[old-shell]");
+
+    click(findByTestId(renderEditor(), "apply-selective-restore"));
+    expect(states[1]).toBe("legacy.example.com");
+    expect(states[3]).toBe("legacy-tool");
+    expect(states[4]).toBe("shadow-shell\nold-shell");
+    expect(policyPostCalls()).toHaveLength(0);
+  });
+
+  it("cancels a selective restore preview without changing the draft", async () => {
+    await loadEditorWithSelectiveFetch();
+
+    click(findByTestId(renderEditor(), "selective-restore-version-1"));
+    click(findByTestId(renderEditor(), "preview-selective-restore"));
+    expect(states[RESTORE_PREVIEW_INDEX]).not.toBeNull();
+
+    click(findByTestId(renderEditor(), "cancel-selective-restore"));
+
+    expect(states[RESTORE_VERSION_INDEX]).toBeNull();
+    expect(states[RESTORE_SELECTED_INDEX]).toEqual([]);
+    expect(states[RESTORE_PREVIEW_INDEX]).toBeNull();
+    expect(states[RESTORE_STATUS_INDEX]).toBe("Selective restore canceled. No changes were applied.");
+    expect(states[1]).toBe("api.example.com");
+    expect(states[3]).toBe("research-pro");
+    expect(policyPostCalls()).toHaveLength(0);
+  });
+
+  it("invalidates the preview and reports a version conflict before save", async () => {
+    await loadEditorWithSelectiveFetch({
+      policyPost: {
+        ok: false,
+        status: 409,
+        body: {
+          error: "Policy was changed by another operator.",
+          code: "POLICY_VERSION_CONFLICT",
+          expectedVersion: 2,
+          currentVersion: 3,
+          currentUpdatedAt: "2026-10-01T00:00:00.000Z",
+        },
+      },
+    });
+
+    click(findByTestId(renderEditor(), "selective-restore-version-1"));
+    click(findByTestId(renderEditor(), "preview-selective-restore"));
+    click(findByTestId(renderEditor(), "apply-selective-restore"));
+
+    // Applying only updates the draft; validation and explicit save are still needed.
+    expect(policyPostCalls()).toHaveLength(0);
+    click(findByTestId(renderEditor(), "validate-draft-button"));
+    await flush();
+    click(findByTestId(renderEditor(), "activate-policy-button"));
+    await flush();
+
+    expect(getStatus()).toBe("Conflict: server is at v3, your edit was based on v2.");
+    expect(states[RESTORE_PREVIEW_INDEX]).toBeNull();
+    expect(states[RESTORE_STATUS_INDEX]).toContain("version conflict");
+    const tree = renderEditor();
+    expect(treeText(tree)).toContain("Save conflict — another operator edited this policy");
+    expect(policyPostCalls()).toHaveLength(1);
+    expect(policyPostCalls()[0]!.init.body).toContain('"expectedVersion":2');
+  });
+
+  it("invalidates an existing preview when the baseline version changes on reload", async () => {
+    await loadEditorWithSelectiveFetch();
+
+    click(findByTestId(renderEditor(), "selective-restore-version-1"));
+    click(findByTestId(renderEditor(), "preview-selective-restore"));
+    expect(states[RESTORE_PREVIEW_INDEX]).not.toBeNull();
+
+    // The server baseline moved to version 3 before the operator saved.
+    setupSelectiveFetch({ currentVersion: 3 });
+    click(findByTestId(renderEditor(), "reload-policy-button"));
+    await flush();
+
+    expect(states[RESTORE_VERSION_INDEX]).toBeNull();
+    expect(states[RESTORE_PREVIEW_INDEX]).toBeNull();
+    expect(states[6]).toBe(3);
+    expect(policyPostCalls()).toHaveLength(0);
+  });
+
+  it("preserves viewer restrictions for selective restore controls", async () => {
+    sessionState.isOperator = false;
+    await loadEditorWithSelectiveFetch();
+
+    const versionButton = findByTestId(renderEditor(), "selective-restore-version-1");
+    expect(versionButton?.props?.disabled).toBe(true);
+
+    // Bypassing the disabled button must not open a preview or change the draft.
+    click(versionButton);
+    expect(states[RESTORE_VERSION_INDEX]).toBeNull();
+    expect(getStatus()).toContain("Viewer role is read-only");
+    expect(policyPostCalls()).toHaveLength(0);
+  });
+});
+
 describe("PolicyEditor activation gate", () => {
   beforeEach(() => {
     hookIndex = 0;
@@ -283,6 +527,8 @@ describe("PolicyEditor activation gate", () => {
     mockEffectCb = null;
     Object.assign(sessionState, DEFAULT_SESSION);
     fetchMock.mockReset();
+    sessionState.loading = false;
+    sessionState.isOperator = true;
   });
 
   it("keeps activate disabled until the validate route accepts the draft", async () => {

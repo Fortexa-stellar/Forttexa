@@ -97,7 +97,7 @@ export function parsePolicyExportText(
 
   const parsed = parsePolicyImport(data);
   if (!parsed.ok) {
-    return { ok: false, error: `${label} export rejected: ${parsed.error}` };
+    return { ok: false, error: `${label} export rejected.` };
   }
 
   return { ok: true, document: parsed.document };
@@ -132,7 +132,7 @@ export async function comparePolicyExports(
     });
 
     const changedRules = generatePolicyDiff(baseline.policy, candidate.policy).changes.map(
-      (change) => change.path,
+      (change) => change.path.split("[", 1)[0],
     );
 
     return {

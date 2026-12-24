@@ -102,6 +102,7 @@ export function useWalletReconciliation(options: {
       return;
     }
 
+    setBalance(null);
     setStatus("checking");
     setError(null);
     setLoading(true);
@@ -168,7 +169,7 @@ export function useWalletReconciliation(options: {
       }
 
       const payloadAccount = normalizeWalletAccount(payload.publicKey);
-      if (payloadAccount && payloadAccount !== account) {
+      if (!response.ok || payload.error || !payloadAccount || payloadAccount !== account) {
         // The endpoint returned another account's balance. Never misattribute it.
         setBalance(null);
         return;

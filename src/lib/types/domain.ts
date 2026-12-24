@@ -100,8 +100,6 @@ export interface DecisionResult {
   riskScore: number;
   riskFindings: SecurityFinding[];
   requiresManualApproval: boolean;
-  /** First rule id that explains the decision, when present. */
-  primaryRuleId?: string | null;
   /** Analyzer health metadata - tracks timeouts and degradation. */
   analyzerStatus?: AnalyzerStatus;
   /** Reason code of the security check (analyzer or blocklist) that denied the action. */

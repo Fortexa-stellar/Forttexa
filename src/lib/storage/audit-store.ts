@@ -4,6 +4,11 @@ import { randomUUID } from "node:crypto";
 import { GENESIS_HASH, computeEntryHash, verifyHashChain } from "@/lib/audit/hash-chain";
 import type { AuditPagination } from "@/lib/audit/pagination";
 import type { AuditWindow } from "@/lib/audit/decision-summary";
+import {
+  buildAnalyzerAvailabilitySummary,
+  DEFAULT_ANALYZER_AVAILABILITY_WINDOW,
+  type AnalyzerAvailabilitySummary,
+} from "@/lib/ops/analyzer-availability";
 import { runWithDatabase, runWithDatabaseStrict } from "@/lib/storage/db";
 import { getFortexaStoreDir, getFortexaStorePath, resolveContainedStorePath } from "@/lib/storage/paths";
 import type { ContainedStorePath } from "@/lib/storage/paths";
@@ -245,6 +250,50 @@ export async function getAuditEntryForUser(
 
 export async function getAuditEntryById(userId: string, entryId: string) {
   return (await getAuditEntryForUser(userId, entryId)) ?? undefined;
+}
+
+/**
+ * Loads a small set of entries for one authenticated user only. Missing ids
+ * resolve to null so callers cannot tell a deleted record from another
+ * account's record.
+ */
+export async function getAuditEntriesByIds(
+  userId: string,
+  entryIds: string[],
+): Promise<Array<AuditEntry | null>> {
+  const entries = await listAuditEntries(userId);
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  return entryIds.map((entryId) => byId.get(entryId) ?? null);
+}
+
+/**
+ * Operator-facing analyzer availability summary over a bounded window.
+ * Reads audit entries across users only to produce aggregate bucket counts;
+ * it never returns ids, users, actions or payment payloads.
+ */
+export async function getAnalyzerAvailabilitySummary(options: {
+  windowMinutes?: number;
+  now?: Date | string | number;
+  bucketCount?: number;
+} = {}): Promise<AnalyzerAvailabilitySummary> {
+  const windowMinutes = options.windowMinutes ?? DEFAULT_ANALYZER_AVAILABILITY_WINDOW;
+  const endDate = options.now instanceof Date
+    ? new Date(options.now.getTime())
+    : new Date(options.now ?? Date.now());
+  if (!Number.isFinite(endDate.getTime())) {
+    throw new Error("now must be a valid date.");
+  }
+
+  const start = new Date(endDate.getTime() - windowMinutes * 60_000).toISOString();
+  const end = endDate.toISOString();
+  const entriesByUser = await listAllAuditEntriesByUser({ from: start, to: end });
+  const entries = Object.values(entriesByUser).flat();
+
+  return buildAnalyzerAvailabilitySummary(entries, {
+    now: endDate,
+    windowMinutes,
+    bucketCount: options.bucketCount,
+  });
 }
 
 export async function listAuditEntries(

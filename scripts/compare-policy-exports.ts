@@ -160,6 +160,8 @@ export async function runCli(argv: string[], io: CliIo = defaultIo()): Promise<n
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  // The standalone comparison only uses offline inputs.
+  delete process.env.FORTEXA_BLOCKLIST_URL;
   void runCli(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });

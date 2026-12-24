@@ -121,7 +121,7 @@ class Runtime {
   }
 
   getState(index: number) {
-    return this.hooks[index]?.value;
+    return this.hooks.filter((slot) => slot.kind === "state")[index]?.value;
   }
 
   render() {
@@ -365,7 +365,7 @@ describe("DecisionConsole quote expiry (#74)", () => {
     await vi.advanceTimersByTimeAsync(11_000);
     await settle(rt);
 
-    expect(findButton(rt, "Sign & submit").props.disabled).toBe(true);
+    expect(findButton(rt, "Waiting for Freighter").props.disabled).toBe(true);
     expect(treeText(rt)).toContain("Quote expired");
 
     wallet.resolve({ ok: true, signedXdr: "STALE_SIGNED_XDR", signerAddress: SOURCE });
@@ -401,7 +401,7 @@ describe("DecisionConsole quote expiry (#74)", () => {
     await prepare(rt);
     expect(buildCalls).toHaveLength(2);
     expect(buildCalls[1]!.body.destination).toBe(OTHER_DESTINATION);
-    expect((rt.getState(7) as { xdr: string }).xdr).toBe("UNSIGNED_XDR_2");
+    expect(rt.getState(12)).toBe("UNSIGNED_XDR_2");
   });
 
   it("submits a manual signature directly when fresh and rechecks freshness before submission", async () => {
@@ -409,7 +409,7 @@ describe("DecisionConsole quote expiry (#74)", () => {
     seedExecuteStep(rt);
     await prepare(rt);
 
-    rt.setters[12]("MANUAL_SIGNED_XDR");
+    rt.setters[13]("MANUAL_SIGNED_XDR");
     rt.dirty = false;
     rt.render();
     await settle(rt);
@@ -432,7 +432,7 @@ describe("DecisionConsole quote expiry (#74)", () => {
     submitCalls = [];
     buildTtlMs = 10_000;
     await prepare(rt);
-    rt.setters[12]("LATE_MANUAL_SIGNED_XDR");
+    rt.setters[13]("LATE_MANUAL_SIGNED_XDR");
     rt.dirty = false;
     rt.render();
     await settle(rt);
@@ -472,7 +472,7 @@ describe("DecisionConsole quote expiry (#74)", () => {
       destination: DESTINATION,
       amountXLM: "18.0000000",
     });
-    expect((rt.getState(7) as { xdr: string }).xdr).toBe("UNSIGNED_XDR_2");
+    expect(rt.getState(12)).toBe("UNSIGNED_XDR_2");
     expect(findButton(rt, "Sign & submit").props.disabled).toBe(false);
 
     freighter.signFreighterXdr.mockResolvedValueOnce({

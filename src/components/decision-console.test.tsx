@@ -172,7 +172,7 @@ function renderExecutableStep() {
     usage: { spentXLM: 0, toolCalls: 1 },
   };
   states[AUDIT_ENTRY_ID] = "audit-1";
-  states[7] = "build-authorization";
+  states[BUILD_AUTHORIZATION] = "build-authorization";
   states[QUOTE_EXPIRES_AT] = new Date(Date.now() + 60_000).toISOString();
   states[UNSIGNED_XDR_SLOT] = UNSIGNED_XDR;
   states[SIGNED_XDR_SLOT] = UNSIGNED_XDR;
