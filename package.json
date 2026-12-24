@@ -16,6 +16,7 @@
     "policy:inspect": "tsx scripts/inspect-policy-dir.ts",
     "demo:scenarios": "tsx scripts/demo-scenarios.ts",
     "scenario:minimize": "tsx scripts/minimize-scenario-policy.ts",
+    "policies:boundary-cases": "tsx scripts/spending-limit-boundaries.ts",
     "db:migrate": "tsx scripts/run-db-migrations.ts",
     "demo:reset": "tsx scripts/reset-local-demo-state.ts",
     "check:env-duplicates": "node scripts/check-env-duplicates.mjs",
