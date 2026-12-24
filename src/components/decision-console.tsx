@@ -22,6 +22,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Stepper } from "@/components/ui/stepper";
 import { signFreighterXdr, type FreighterSignErrorCode } from "@/lib/auth/freighter";
+import { isQuoteExpired, parseQuoteExpiry } from "@/lib/stellar/quote-expiry";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
 import { PLAN_ERRORS } from "@/lib/ai/plan-errors";
 import type { PlanReviewSummary } from "@/lib/ai/plan-filter";
@@ -204,6 +205,9 @@ export function DecisionConsole() {
   const signingRef = useRef(false);
   const evaluationInFlight = useRef(false);
   const accountRef = useRef(userId ?? null);
+  // Single-submission invariants for a built quote.
+  const submittingRef = useRef(false);
+  const submittedBuildIdsRef = useRef<Set<string>>(new Set());
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [signError, setSignError] = useState<{ code: FreighterSignErrorCode; message: string } | null>(null);
 
@@ -264,6 +268,7 @@ export function DecisionConsole() {
     setSourcePublicKey("");
     setSignError(null);
     setSubmitErrorDetails(null);
+    submittingRef.current = false;
   }
 
   function getExplorerUrl(hash: string) {
@@ -490,6 +495,15 @@ export function DecisionConsole() {
 
   async function signWithFreighter() {
     if (!ensureOperator() || !unsignedXdr) return;
+
+    const expiresAtMs = parseQuoteExpiry(paymentQuoteExpiresAt);
+    const startedAtMs = Date.now();
+    if (expiresAtMs === null || isQuoteExpired(expiresAtMs, startedAtMs)) {
+      setSignedXdrInput("");
+      setMessage("Payment quote expired. Rebuild the payment before signing.");
+      return;
+    }
+
     // A signing request is already waiting on the wallet: reusing the open
     // prompt instead of stacking a second one behind it.
     if (signingRef.current) return;
@@ -505,6 +519,15 @@ export function DecisionConsole() {
         expectedNetworkPassphrase: networkPassphrase,
         sourcePublicKey: sourcePublicKey || undefined,
       });
+
+      // Recheck freshness after Freighter returns, before any submission.
+      const returnedAtMs = Date.now();
+      if (isQuoteExpired(expiresAtMs!, returnedAtMs)) {
+        setSignedXdrInput("");
+        setMessage("Payment quote expired while signing. Rebuild the payment and sign again.");
+        pushToast("error", "Payment quote expired while signing.");
+        return;
+      }
 
       if (!result.ok) {
         setSignError({ code: result.code, message: result.message });
@@ -536,6 +559,22 @@ export function DecisionConsole() {
       return;
     }
 
+    const expiresAtMs = parseQuoteExpiry(paymentQuoteExpiresAt);
+    if (expiresAtMs === null || isQuoteExpired(expiresAtMs, Date.now())) {
+      setSignedXdrInput("");
+      setMessage("Payment quote expired. Rebuild the payment before submitting.");
+      return;
+    }
+
+    // Single-submission guard: reject re-submission of an already-submitted build.
+    if (submittingRef.current) return;
+    const submitKey = `${authorizedAuditEntryId}::${paymentBuildAuthorization}`;
+    if (submittedBuildIdsRef.current.has(submitKey)) {
+      setMessage("This payment was already submitted.");
+      return;
+    }
+
+    submittingRef.current = true;
     setLoading(true);
     setSubmitErrorDetails(null);
     try {
@@ -577,10 +616,12 @@ export function DecisionConsole() {
       const explorerUrl = submitPayload.explorerUrl ?? getExplorerUrl(submitPayload.payment.hash);
       setLastTxExplorerUrl(explorerUrl);
       setMessage(`Payment submitted: ${explorerUrl}`);
+      submittedBuildIdsRef.current.add(submitKey);
       pushToast("success", "Transaction submitted.");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Submit failed.");
     } finally {
+      submittingRef.current = false;
       setLoading(false);
     }
   }
