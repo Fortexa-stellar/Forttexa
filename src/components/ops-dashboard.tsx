@@ -5,7 +5,15 @@ import type { ReactNode } from "react";
 import { AlertTriangle, CheckCircle2, Clock3, Database, HelpCircle, Shield, ShieldAlert, ShieldCheck, ShieldOff } from "lucide-react";
 import { Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
+import { MetricIntervalsTable } from "@/components/metric-intervals-table";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  INITIAL_METRIC_INTERVALS,
+  reduceMetricIntervals,
+  type MetricIntervalState,
+  type MetricObservation,
+} from "@/lib/observability/metric-intervals";
+import { SubmitLeasePanel } from "@/components/submit-lease-panel";
 import type { MetricsSnapshot, OpsCounters } from "@/lib/observability/metrics";
 import type { MigrationReport } from "@/lib/readiness/migration-report";
 
@@ -59,6 +67,9 @@ type AuditExportResponse = {
   scope: "all";
   exportedBy: string;
   entriesByUser: Record<string, Array<{ stellarTxHash?: string }>>;
+type AuditCountResponse = {
+  count: number;
+  timestamp: string;
 };
 
 type MetricSample = {
@@ -155,7 +166,7 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [metrics, setMetrics] = useState<MetricsResponse | null>(initialMetrics ?? null);
   const [integrity, setIntegrity] = useState<IntegrityResponse | null>(null);
-  const [txCount, setTxCount] = useState<number | null>(null);
+  const [txCount, setTxCount] = useState<AuditCountResponse | null>(null);
   const [samples, setSamples] = useState<MetricSample[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -163,30 +174,51 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
   const [integrityLoading, setIntegrityLoading] = useState(true);
   const [migrationReport, setMigrationReport] = useState<MigrationReport | null>(null);
   const [migrationStatus, setMigrationStatus] = useState<MigrationDiagnosticsStatus>("loading");
+  const [metricIntervals, setMetricIntervals] = useState<MetricIntervalState>(INITIAL_METRIC_INTERVALS);
+  const [recentSort, setRecentSort] = useState<{ key: "route" | "count" | "errorRate"; ascending: boolean }>({
+    key: "errorRate",
+    ascending: false,
+  });
 
   useEffect(() => {
     let cancelled = false;
+    let latestPoll = 0;
+    let latestAppliedPoll = 0;
+
+    /** Polls can overlap when a response is slow; a late one must not rewrite history. */
+    function applyObservation(poll: number, observation: MetricObservation) {
+      if (cancelled || poll < latestAppliedPoll) {
+        return;
+      }
+      latestAppliedPoll = poll;
+      setMetricIntervals((current) => reduceMetricIntervals(current, observation));
+    }
 
     async function loadTxCount() {
       setTxLoading(true);
 
       try {
-        const auditResponse = await fetch("/api/audit/export?format=json&scope=all", { cache: "no-store" });
+        const auditResponse = await fetch("/api/audit/count", { cache: "no-store" });
 
         if (!auditResponse.ok) {
           throw new Error("Failed to fetch signed transaction count.");
         }
 
-        const auditPayload = (await auditResponse.json()) as AuditExportResponse;
-        const extractedTxCount = Object.values(auditPayload.entriesByUser)
-          .flatMap((entries) => entries)
-          .filter((entry) => Boolean(entry.stellarTxHash)).length;
+        const auditPayload = (await auditResponse.json()) as AuditCountResponse;
+        if (
+          !Number.isInteger(auditPayload.count) ||
+          auditPayload.count < 0 ||
+          typeof auditPayload.timestamp !== "string" ||
+          Number.isNaN(Date.parse(auditPayload.timestamp))
+        ) {
+          throw new Error("Invalid signed transaction count response.");
+        }
 
         if (cancelled) {
           return;
         }
 
-        setTxCount(extractedTxCount);
+        setTxCount(auditPayload);
       } catch {
         if (!cancelled) {
           setTxCount(null);
@@ -257,22 +289,37 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
           setMigrationReport(null);
           setMigrationStatus("unavailable");
         }
+    async function loadMetrics(): Promise<MetricsResponse> {
+      latestPoll += 1;
+      const poll = latestPoll;
+
+      try {
+        const metricsResponse = await fetch("/api/metrics", { cache: "no-store" });
+        if (!metricsResponse.ok) {
+          throw new Error("Failed to fetch ops telemetry.");
+        }
+
+        const metricsPayload = (await metricsResponse.json()) as MetricsResponse;
+        applyObservation(poll, { type: "sample", reading: metricsPayload, observedAtMs: Date.now() });
+        return metricsPayload;
+      } catch (metricsError) {
+        applyObservation(poll, { type: "missing", observedAtMs: Date.now() });
+        throw metricsError;
       }
     }
 
     async function loadCore() {
       try {
-        const [healthResponse, metricsResponse] = await Promise.all([
+        const [healthResponse, metricsPayload] = await Promise.all([
           fetch("/api/health", { cache: "no-store" }),
-          fetch("/api/metrics", { cache: "no-store" }),
+          loadMetrics(),
         ]);
 
-        if (!healthResponse.ok || !metricsResponse.ok) {
+        if (!healthResponse.ok) {
           throw new Error("Failed to fetch ops telemetry.");
         }
 
         const healthPayload = (await healthResponse.json()) as HealthResponse;
-        const metricsPayload = (await metricsResponse.json()) as MetricsResponse;
 
         if (cancelled) {
           return;
@@ -335,6 +382,24 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
   // Allow/deny, rate-limit and submit-failure totals are read straight off the
   // metrics snapshot. They are never recomputed from the audit table.
   const counters = useMemo(() => readCounters(metrics), [metrics]);
+  const sortedRecent = useMemo(() => {
+    const rows = [...((metrics as MetricsResponse | null)?.recent ?? [])];
+    return rows.sort((left, right) => {
+      const comparison =
+        recentSort.key === "route"
+          ? `${left.method} ${left.route}`.localeCompare(`${right.method} ${right.route}`)
+          : left[recentSort.key] - right[recentSort.key];
+      return recentSort.ascending ? comparison : -comparison;
+    });
+  }, [metrics, recentSort]);
+
+  function toggleRecentSort(key: "route" | "count" | "errorRate") {
+    setRecentSort((current) =>
+      current.key === key
+        ? { key, ascending: !current.ascending }
+        : { key, ascending: key === "route" },
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -383,6 +448,8 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
           <code className="font-mono">GET /api/metrics</code>. Empty snapshot reads as zeroes.
         </p>
       </section>
+
+      <SubmitLeasePanel />
 
       <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         <Card>
@@ -444,13 +511,20 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
         <Card>
           <CardHeader>
             <CardDescription>Signed TX Count</CardDescription>
-            <CardTitle className="flex items-center gap-2 text-2xl">
+            <CardTitle className="flex items-center gap-2 text-2xl" data-testid="ops-signed-tx-count">
               <Clock3 aria-hidden="true" className="h-5 w-5 text-fuchsia-300" />
-              {txLoading ? "Loading" : txCount ?? "-"}
+              {txLoading ? "Loading" : txCount?.count ?? "-"}
             </CardTitle>
           </CardHeader>
           <CardContent className="text-sm text-[hsl(var(--muted-foreground))]">
-            From audit export (`scope=all`)
+            {txCount ? (
+              <>
+                <p>From operator audit count query</p>
+                <p>Collected: {new Date(txCount.timestamp).toLocaleString()}</p>
+              </>
+            ) : (
+              <p>From operator audit count query — unavailable</p>
+            )}
           </CardContent>
         </Card>
 
@@ -538,6 +612,45 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
       </section>
 
       <section className="grid gap-4 lg:grid-cols-5">
+        <Card className="lg:col-span-5">
+          <CardHeader>
+            <CardTitle>Recent Route Errors</CardTitle>
+            <CardDescription>Normalized route and response class · rolling 60-second window</CardDescription>
+          </CardHeader>
+          <CardContent>
+            {sortedRecent.length === 0 ? (
+              <p className="text-sm text-[hsl(var(--muted-foreground))]">No traffic in the recent 60-second window.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm" data-testid="recent-error-table">
+                  <thead className="text-xs uppercase text-[hsl(var(--muted-foreground))]">
+                    <tr>
+                      <th className="p-2"><button type="button" onClick={() => toggleRecentSort("route")}>Route</button></th>
+                      <th className="p-2">Class</th>
+                      <th className="p-2"><button type="button" onClick={() => toggleRecentSort("count")}>Requests</button></th>
+                      <th className="p-2">Errors</th>
+                      <th className="p-2"><button type="button" onClick={() => toggleRecentSort("errorRate")}>Error rate</button></th>
+                      <th className="p-2">State</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sortedRecent.map((row) => (
+                      <tr key={`${row.method}:${row.route}:${row.responseClass}`} className="border-t border-[hsl(var(--border))]">
+                        <td className="p-2 font-mono">{row.method} {row.route}</td>
+                        <td className="p-2">{row.responseClass}</td>
+                        <td className="p-2">{row.count}</td>
+                        <td className="p-2">{row.errors}</td>
+                        <td className="p-2">{formatPct(row.errorRate)}</td>
+                        <td className="p-2">{row.count === 0 ? "Idle — no traffic" : "Traffic observed"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
         <Card className="lg:col-span-3">
           <CardHeader>
             <CardTitle>Traffic Trend</CardTitle>
@@ -643,6 +756,7 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
           ) : null}
         </CardContent>
       </Card>
+      <MetricIntervalsTable intervals={metricIntervals.intervals} />
     </div>
   );
 }

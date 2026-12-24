@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { History } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -8,7 +8,21 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
-import type { SimulationReport, SimulationSource } from "@/lib/decision/simulate";
+import {
+  beginSimulationRequest,
+  isSimulationRequestCurrent,
+  type SimulationRequestLifecycle,
+  type SimulationReport,
+  type SimulationSource,
+} from "@/lib/decision/simulate";
+import {
+  mergePolicyThreeWay,
+  POLICY_MERGE_FIELDS,
+  withDerivedCapStroops,
+  type PolicyMergeChoice,
+  type PolicyMergeChoices,
+  type PolicyMergeField,
+} from "@/lib/policy/merge";
 import {
   applyValidateResponse,
   buildValidationDisplayErrors,
@@ -19,6 +33,13 @@ import {
   type PolicyFieldErrors,
   type PolicyValidationGate,
 } from "@/lib/policy/activation";
+import {
+  findPolicyConflicts,
+  policyRowRange,
+  removePolicyRow,
+  type PolicyConflictOccurrence,
+  type PolicyListDraft,
+} from "@/lib/policy/conflicts";
 import type { DecisionType, PolicyConfig } from "@/lib/types/domain";
 import {
   applyMemoDestinationBatch,
@@ -29,8 +50,22 @@ import {
   type MemoDestinationIssue,
 } from "@/lib/policy/memo-destinations";
 import { hasSensitiveField } from "@/lib/settings/save-safety";
+import {
+  POLICY_CONFLICTS_TITLE_ID,
+  POLICY_LIST_LABELS,
+  PolicyConflicts,
+  policyListInputId,
+} from "@/components/policy-conflicts";
 import { PolicyImportExport } from "@/components/policy-import-export";
 import type { PolicyExport } from "@/lib/policy/import-export";
+import {
+  buildRuleHistoryProjection,
+  describeRulePlacement,
+  rulePlacementAtVersion,
+  searchRuleTraces,
+  type HistoryGap,
+  type RuleHistoryEvent,
+} from "@/lib/policy/history-projection";
 
 type PolicyResponse = {
   policy?: PolicyConfig;
@@ -54,6 +89,22 @@ type PolicyConflictState = {
   currentVersion: number;
   currentUpdatedAt: string | null;
   message: string;
+};
+
+/** A conflict removal and the field text on both sides of it. */
+type ConflictRemoval = {
+  occurrence: PolicyConflictOccurrence;
+  before: string;
+  after: string;
+};
+
+type PolicyMergePreviewState = {
+  basePolicy: PolicyConfig;
+  localPolicy: PolicyConfig;
+  latestPolicy: PolicyConfig;
+  latestVersion: number;
+  latestUpdatedAt: string | null;
+  choices: PolicyMergeChoices;
 };
 
 type PolicyHistoryEntry = {
@@ -93,6 +144,57 @@ function textToList(text: string) {
     .filter(Boolean);
 }
 
+/** One sentence that explains why a stretch of history cannot be replayed. */
+function describeHistoryGap(gap: HistoryGap): string {
+  if (gap.reason === "unknown_start") {
+    return `History starts at v${gap.newerVersion}; earlier versions are not loaded.`;
+  }
+
+  if (gap.reason === "unreadable_policy") {
+    return `Version v${gap.missingVersions[0] ?? gap.newerVersion} has no readable policy data.`;
+  }
+
+  const count = gap.missingCount ?? gap.missingVersions.length;
+  const label = gap.missingVersions.length > 0
+    ? gap.missingVersions.map((version) => `v${version}`).join(", ")
+    : `${count} version(s)`;
+
+  return `Missing between v${gap.olderVersion ?? "?"} and v${gap.newerVersion}: ${label}.`;
+}
+
+/** One sentence that explains what happened to a rule in one saved version. */
+function describeRuleEvent(event: RuleHistoryEvent): string {
+  if (event.change === "added") {
+    return `added to the ${describeRulePlacement(event.to)}`;
+  }
+
+  if (event.change === "removed") {
+    return `removed from the ${describeRulePlacement(event.from)}`;
+  }
+
+  return `moved from the ${describeRulePlacement(event.from)} to the ${describeRulePlacement(event.to)}`;
+}
+
+function formatMergeValue(value: unknown) {
+  if (value === undefined) return "(not set)";
+  if (Array.isArray(value)) return value.length > 0 ? value.join(", ") : "(empty)";
+  if (typeof value === "object" && value !== null) return JSON.stringify(value);
+  return String(value);
+}
+
+const POLICY_MERGE_FIELD_LABELS: Record<PolicyMergeField, string> = {
+  allowedDomains: "Allowed domains",
+  blockedDomains: "Blocked domains",
+  allowedTools: "Allowed tools",
+  blockedTools: "Blocked tools",
+  perTxCapXLM: "Per-transaction cap",
+  dailyCapXLM: "Daily spending cap",
+  maxToolCallsPerDay: "Max tool calls per day",
+  riskThreshold: "Risk score threshold",
+  allowedHours: "Allowed hours",
+  memoRequiredDestinations: "Memo-required destinations",
+};
+
 export function PolicyEditor({
   networkMatches,
   networkFingerprint,
@@ -131,15 +233,28 @@ export function PolicyEditor({
   const [memoDestinations, setMemoDestinations] = useState<string[]>([]);
   const [memoIssues, setMemoIssues] = useState<MemoDestinationIssue[]>([]);
   const [selectedMemoDestination, setSelectedMemoDestination] = useState("");
+  const [conflictRemoval, setConflictRemoval] = useState<ConflictRemoval | null>(null);
+  // Read-only trace panel state. It never touches the draft fields above.
+  const [ruleQuery, setRuleQuery] = useState("");
+  const [inspectedRuleKey, setInspectedRuleKey] = useState<string | null>(null);
+  const [inspectedVersion, setInspectedVersion] = useState<number | null>(null);
+  const [simulationLifecycle, setSimulationLifecycle] = useState<SimulationRequestLifecycle>({
+    status: "idle",
+  });
+  const simulationRequestId = useRef(0);
+  const liveDraftKey = useRef<string | null>(null);
+
+  const [baselinePolicy, setBaselinePolicy] = useState<PolicyConfig | null>(null);
+  const [mergePreview, setMergePreview] = useState<PolicyMergePreviewState | null>(null);
 
   const sensitivePayload = hasSensitiveField(policy);
   const networkMismatch = !networkMatches || serverNetworkMatches === false;
-  const writeDisabled = loading || sessionLoading || !isOperator;
+  const writeDisabled = loading || sessionLoading || !isOperator || mergePreview !== null;
   const saveDisabled = writeDisabled || serverNetworkMatches !== true || networkMismatch || sensitivePayload;
 
   /** Assemble the unsaved draft policy from the current editor state. */
   function buildDraftPolicy(base: PolicyConfig): PolicyConfig {
-    return {
+    return withDerivedCapStroops({
       ...base,
       allowedDomains: textToList(allowedDomains),
       blockedDomains: textToList(blockedDomains),
@@ -147,6 +262,7 @@ export function PolicyEditor({
       blockedTools: textToList(blockedTools),
       memoRequiredDestinations: memoDestinations,
     };
+    });
   }
 
   /** Seed every text/list editor field from a server policy document. */
@@ -190,6 +306,63 @@ export function PolicyEditor({
   const activateBlocked = draftIsBlockedByFailedValidation(validationGate, currentDraftKey);
   /** Activation is only possible after the validate route accepted this exact draft. */
   const activateUnlocked = canActivateDraft(validationGate, currentDraftKey);
+  /** A result for an earlier draft says nothing about this one, so it is not shown. */
+  const visibleValidationGate =
+    validationGate.draftKey === currentDraftKey ? validationGate : INITIAL_POLICY_VALIDATION_GATE;
+
+  const listDraft: PolicyListDraft = { allowedDomains, blockedDomains, allowedTools, blockedTools };
+  const listSetters = {
+    allowedDomains: setAllowedDomains,
+    blockedDomains: setBlockedDomains,
+    allowedTools: setAllowedTools,
+    blockedTools: setBlockedTools,
+  };
+  const listConflicts = findPolicyConflicts(listDraft);
+  /** Undo is only offered while the field is untouched, so it can never drop later edits. */
+  const undoableRemoval =
+    conflictRemoval && listDraft[conflictRemoval.occurrence.field] === conflictRemoval.after ? conflictRemoval : null;
+
+  function jumpToOccurrence({ field, row }: PolicyConflictOccurrence) {
+    const input = document.getElementById(policyListInputId(field)) as HTMLTextAreaElement | null;
+    if (!input) return;
+
+    // A disabled field cannot take focus, so read-only viewers land on its container.
+    if (input.disabled) {
+      input.parentElement?.focus();
+    } else {
+      input.focus();
+    }
+    const { start, end } = policyRowRange(listDraft[field], row);
+    input.setSelectionRange(start, end);
+    input.scrollTop = (input.scrollHeight / listDraft[field].split("\n").length) * row;
+  }
+
+  function removeOccurrence(occurrence: PolicyConflictOccurrence) {
+    if (writeDisabled) return;
+
+    const before = listDraft[occurrence.field];
+    const after = removePolicyRow(before, occurrence.row);
+    listSetters[occurrence.field](after);
+    setConflictRemoval({ occurrence, before, after });
+    // The pressed button disappears with its row; keep keyboard focus in the panel.
+    document.getElementById(POLICY_CONFLICTS_TITLE_ID)?.focus();
+  }
+
+  function undoRemoval() {
+    if (writeDisabled || !undoableRemoval) return;
+
+    listSetters[undoableRemoval.occurrence.field](undoableRemoval.before);
+    setConflictRemoval(null);
+    document.getElementById(POLICY_CONFLICTS_TITLE_ID)?.focus();
+  }
+
+  const invalidateSimulation = useCallback(() => {
+    simulationRequestId.current += 1;
+    setSimulationLifecycle({ status: "idle" });
+    setSimulating(false);
+    setSimulation(null);
+    setSimStatus(null);
+  }, []);
 
   const loadPolicy = useCallback(async () => {
     setLoading(true);
@@ -203,17 +376,25 @@ export function PolicyEditor({
       }
 
       applyLoadedPolicy(payload.policy);
+      setPolicy(payload.policy);
+      setBaselinePolicy(payload.policy);
+      setAllowedDomains(listToText(payload.policy.allowedDomains));
+      setBlockedDomains(listToText(payload.policy.blockedDomains));
+      setAllowedTools(listToText(payload.policy.allowedTools));
+      setBlockedTools(listToText(payload.policy.blockedTools));
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
       setConflict(null);
+      setMergePreview(null);
       setValidationGate(INITIAL_POLICY_VALIDATION_GATE);
+      invalidateSimulation();
       setStatus("Policy loaded.");
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Unexpected policy load error.");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [invalidateSimulation]);
 
   /**
    * Pull the latest server version and replace the editor draft with it.
@@ -242,10 +423,18 @@ export function PolicyEditor({
       }
 
       applyLoadedPolicy(payload.policy);
+      setPolicy(payload.policy);
+      setBaselinePolicy(payload.policy);
+      setAllowedDomains(listToText(payload.policy.allowedDomains));
+      setBlockedDomains(listToText(payload.policy.blockedDomains));
+      setAllowedTools(listToText(payload.policy.allowedTools));
+      setBlockedTools(listToText(payload.policy.blockedTools));
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
       setConflict(null);
+      setMergePreview(null);
       setValidationGate(INITIAL_POLICY_VALIDATION_GATE);
+      invalidateSimulation();
       setStatus("Reloaded latest policy from server. Local edits discarded — please re-enter your changes.");
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Unexpected reload error.");
@@ -271,6 +460,104 @@ export function PolicyEditor({
 
     await postPolicyUpdate(buildDraftPolicy(policy), "Policy updated successfully.");
   }
+
+  async function prepareConflictMerge() {
+    if (!policy || !baselinePolicy) {
+      setStatus("Cannot reconcile this conflict because the loaded policy baseline is unavailable. Reload the latest policy.");
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const response = await fetch("/api/policy", { cache: "no-store" });
+      const payload = (await response.json()) as PolicyResponse;
+
+      if (!response.ok || payload.error || !payload.policy || typeof payload.version !== "number") {
+        setStatus(payload.error ?? "Failed to load the latest policy for reconciliation.");
+        return;
+      }
+
+      const localPolicy = buildDraftPolicy(policy);
+      const merge = mergePolicyThreeWay(baselinePolicy, localPolicy, payload.policy);
+      const choices: PolicyMergeChoices = {};
+      for (const mergeConflict of merge.conflicts) {
+        choices[mergeConflict.field] = "server";
+      }
+
+      setMergePreview({
+        basePolicy: baselinePolicy,
+        localPolicy,
+        latestPolicy: payload.policy,
+        latestVersion: payload.version,
+        latestUpdatedAt: payload.updatedAt ?? null,
+        choices,
+      });
+      setStatus(
+        `Compared your draft with the latest policy v${payload.version}. Review the merge choices before applying.`,
+      );
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Unexpected policy reconciliation error.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function chooseMergeValue(field: PolicyMergeField, choice: PolicyMergeChoice) {
+    setMergePreview((current) =>
+      current ? { ...current, choices: { ...current.choices, [field]: choice } } : current,
+    );
+  }
+
+  function applyConflictMerge() {
+    if (!mergePreview) return;
+
+    const merged = mergePolicyThreeWay(
+      mergePreview.basePolicy,
+      mergePreview.localPolicy,
+      mergePreview.latestPolicy,
+      mergePreview.choices,
+    ).policy;
+
+    setPolicy(merged);
+    setBaselinePolicy(mergePreview.latestPolicy);
+    setAllowedDomains(listToText(merged.allowedDomains));
+    setBlockedDomains(listToText(merged.blockedDomains));
+    setAllowedTools(listToText(merged.allowedTools));
+    setBlockedTools(listToText(merged.blockedTools));
+    setUpdatedAt(mergePreview.latestUpdatedAt);
+    setVersion(mergePreview.latestVersion);
+    setConflict(null);
+    setMergePreview(null);
+    setValidationGate(INITIAL_POLICY_VALIDATION_GATE);
+    invalidateSimulation();
+    setConflictRemoval(null);
+    setRollbackPreview(null);
+    setRollbackPreviewVersion(null);
+    setRollbackPreviewStatus(null);
+    setStatus(
+      `Merged into an unsaved draft based on v${mergePreview.latestVersion}. Review the draft and click Save Policy to save it.`,
+    );
+  }
+
+  const mergeResult = mergePreview
+    ? mergePolicyThreeWay(
+        mergePreview.basePolicy,
+        mergePreview.localPolicy,
+        mergePreview.latestPolicy,
+        mergePreview.choices,
+      )
+    : null;
+  const autoMergedFields =
+    mergePreview && mergeResult
+      ? POLICY_MERGE_FIELDS.filter((field) => {
+          const hasConflict = mergeResult.conflicts.some((conflictField) => conflictField.field === field);
+          const localChanged =
+            JSON.stringify(mergePreview.basePolicy[field]) !== JSON.stringify(mergePreview.localPolicy[field]);
+          const serverChanged =
+            JSON.stringify(mergePreview.basePolicy[field]) !== JSON.stringify(mergePreview.latestPolicy[field]);
+          return !hasConflict && (localChanged || serverChanged);
+        })
+      : [];
 
   function resetActivationGate() {
     setValidationGate(INITIAL_POLICY_VALIDATION_GATE);
@@ -335,7 +622,7 @@ export function PolicyEditor({
         if (payload.details?.fieldErrors) {
           setValidationGate({
             status: "invalid",
-            draftKey: null,
+            draftKey: serializePolicyDraft(nextPolicy),
             errors: [],
             fieldErrors: payload.details.fieldErrors,
           });
@@ -345,10 +632,18 @@ export function PolicyEditor({
       }
 
       applyLoadedPolicy(payload.policy);
+      setPolicy(payload.policy);
+      setBaselinePolicy(payload.policy);
+      setAllowedDomains(listToText(payload.policy.allowedDomains));
+      setBlockedDomains(listToText(payload.policy.blockedDomains));
+      setAllowedTools(listToText(payload.policy.allowedTools));
+      setBlockedTools(listToText(payload.policy.blockedTools));
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
+      setMergePreview(null);
       setStatus(successStatus);
       resetActivationGate();
+      invalidateSimulation();
       await loadHistory();
       return true;
     } catch (error) {
@@ -426,6 +721,17 @@ export function PolicyEditor({
       return;
     }
 
+    const submittedDraftKey = currentDraftKey;
+    if (!submittedDraftKey) {
+      setSimStatus("Policy is not loaded yet.");
+      return;
+    }
+
+    const requestId = simulationRequestId.current + 1;
+    simulationRequestId.current = requestId;
+    liveDraftKey.current = submittedDraftKey;
+    const pendingLifecycle = beginSimulationRequest(requestId, submittedDraftKey);
+    setSimulationLifecycle(pendingLifecycle);
     setSimulating(true);
     setSimStatus(null);
     try {
@@ -439,13 +745,35 @@ export function PolicyEditor({
 
       const payload = (await response.json()) as SimulationResponse;
 
+      if (
+        !isSimulationRequestCurrent(
+          pendingLifecycle,
+          simulationRequestId.current,
+          liveDraftKey.current ?? "",
+        )
+      ) {
+        return;
+      }
+
       if (!response.ok || payload.error || !payload.report) {
         setSimulation(null);
-        setSimStatus(payload.error ?? "Simulation failed. Check the policy values and try again.");
+        const error = payload.error ?? "Simulation failed. Check the policy values and try again.";
+        setSimulationLifecycle({
+          status: "failed",
+          requestId,
+          submittedDraftKey,
+          error,
+        });
+        setSimStatus(error);
         return;
       }
 
       setSimulation(payload.report);
+      setSimulationLifecycle({
+        status: "succeeded",
+        requestId,
+        submittedDraftKey,
+      });
 
       const { changed, total } = payload.report.summary;
       const auditNote =
@@ -458,16 +786,34 @@ export function PolicyEditor({
         `Simulated ${total} case(s): ${changed} decision(s) would change. Nothing was saved.${auditNote}`,
       );
     } catch (error) {
+      if (
+        !isSimulationRequestCurrent(
+          pendingLifecycle,
+          simulationRequestId.current,
+          liveDraftKey.current ?? "",
+        )
+      ) {
+        return;
+      }
+      const errorMessage = error instanceof Error ? error.message : "Unexpected simulation error.";
       setSimulation(null);
-      setSimStatus(error instanceof Error ? error.message : "Unexpected simulation error.");
+      setSimulationLifecycle({
+        status: "failed",
+        requestId,
+        submittedDraftKey,
+        error: errorMessage,
+      });
+      setSimStatus(errorMessage);
     } finally {
-      setSimulating(false);
+      if (simulationRequestId.current === requestId) {
+        setSimulating(false);
+      }
     }
   }
 
   const loadHistory = useCallback(async () => {
     try {
-      const response = await fetch("/api/policy/history?limit=8", { cache: "no-store" });
+      const response = await fetch("/api/policy/history?limit=200", { cache: "no-store" });
       const payload = (await response.json()) as PolicyHistoryResponse;
 
       if (!response.ok || payload.error) {
@@ -562,12 +908,20 @@ export function PolicyEditor({
       }
 
       applyLoadedPolicy(payload.policy);
+      setPolicy(payload.policy);
+      setBaselinePolicy(payload.policy);
+      setAllowedDomains(listToText(payload.policy.allowedDomains));
+      setBlockedDomains(listToText(payload.policy.blockedDomains));
+      setAllowedTools(listToText(payload.policy.allowedTools));
+      setBlockedTools(listToText(payload.policy.blockedTools));
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
+      setMergePreview(null);
       setRollbackPreview(null);
       setRollbackPreviewVersion(null);
       setRollbackPreviewStatus(null);
       resetActivationGate();
+      invalidateSimulation();
       setStatus(`Rollback successful to version ${versionToRollback}.`);
       await loadHistory();
     } catch (error) {
@@ -599,8 +953,17 @@ export function PolicyEditor({
       }
 
       applyLoadedPolicy(payload.policy);
+      setPolicy(payload.policy);
+      setBaselinePolicy(payload.policy);
+      setAllowedDomains(listToText(payload.policy.allowedDomains));
+      setBlockedDomains(listToText(payload.policy.blockedDomains));
+      setAllowedTools(listToText(payload.policy.allowedTools));
+      setBlockedTools(listToText(payload.policy.blockedTools));
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
+      invalidateSimulation();
+
+      setMergePreview(null);
       setStatus("Policy imported successfully.");
       await loadHistory();
     } catch (error) {
@@ -632,6 +995,11 @@ export function PolicyEditor({
     void loadPolicy();
     void loadHistory();
   }, [loadPolicy, loadHistory]);
+
+  // Read-only projection of the saved versions, keyed by rule kind and value.
+  // Building it from the loaded history never changes the draft.
+  const ruleHistory = buildRuleHistoryProjection(history);
+  const ruleMatches = searchRuleTraces(ruleHistory, ruleQuery).slice(0, 20);
 
   return (
     <div className="space-y-6">
@@ -665,23 +1033,27 @@ export function PolicyEditor({
           <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
             <p className="text-sm text-[hsl(var(--muted-foreground))]">Per-transaction cap</p>
             <Input
+              data-testid="per-tx-cap-input"
               type="number"
               value={policy?.perTxCapXLM ?? 0}
               disabled={writeDisabled}
-              onChange={(event) =>
-                setPolicy((prev) => (prev ? { ...prev, perTxCapXLM: Number(event.target.value) || 0 } : prev))
-              }
+              onChange={(event) => {
+                invalidateSimulation();
+                setPolicy((prev) => (prev ? { ...prev, perTxCapXLM: Number(event.target.value) || 0 } : prev));
+              }}
             />
           </div>
           <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
             <p className="text-sm text-[hsl(var(--muted-foreground))]">Daily spending cap</p>
             <Input
+              data-testid="daily-cap-input"
               type="number"
               value={policy?.dailyCapXLM ?? 0}
               disabled={writeDisabled}
-              onChange={(event) =>
-                setPolicy((prev) => (prev ? { ...prev, dailyCapXLM: Number(event.target.value) || 0 } : prev))
-              }
+              onChange={(event) => {
+                invalidateSimulation();
+                setPolicy((prev) => (prev ? { ...prev, dailyCapXLM: Number(event.target.value) || 0 } : prev));
+              }}
             />
           </div>
           <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
@@ -690,9 +1062,10 @@ export function PolicyEditor({
               type="number"
               value={policy?.maxToolCallsPerDay ?? 0}
               disabled={writeDisabled}
-              onChange={(event) =>
-                setPolicy((prev) => (prev ? { ...prev, maxToolCallsPerDay: Number(event.target.value) || 0 } : prev))
-              }
+              onChange={(event) => {
+                invalidateSimulation();
+                setPolicy((prev) => (prev ? { ...prev, maxToolCallsPerDay: Number(event.target.value) || 0 } : prev));
+              }}
             />
           </div>
           <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
@@ -701,9 +1074,10 @@ export function PolicyEditor({
               type="number"
               value={policy?.riskThreshold ?? 0}
               disabled={writeDisabled}
-              onChange={(event) =>
-                setPolicy((prev) => (prev ? { ...prev, riskThreshold: Number(event.target.value) || 0 } : prev))
-              }
+              onChange={(event) => {
+                invalidateSimulation();
+                setPolicy((prev) => (prev ? { ...prev, riskThreshold: Number(event.target.value) || 0 } : prev));
+              }}
             />
           </div>
         </CardContent>
@@ -714,12 +1088,20 @@ export function PolicyEditor({
           <CardHeader>
             <CardTitle>Allowed domains</CardTitle>
           </CardHeader>
-          <CardContent>
+          <CardContent
+            tabIndex={-1}
+            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+          >
             <textarea
+              id={policyListInputId("allowedDomains")}
+              aria-label={POLICY_LIST_LABELS.allowedDomains}
               className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
               value={allowedDomains}
               disabled={writeDisabled}
-              onChange={(event) => setAllowedDomains(event.target.value)}
+              onChange={(event) => {
+                invalidateSimulation();
+                setAllowedDomains(event.target.value);
+              }}
             />
           </CardContent>
         </Card>
@@ -727,12 +1109,20 @@ export function PolicyEditor({
           <CardHeader>
             <CardTitle>Blocked domains</CardTitle>
           </CardHeader>
-          <CardContent>
+          <CardContent
+            tabIndex={-1}
+            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+          >
             <textarea
+              id={policyListInputId("blockedDomains")}
+              aria-label={POLICY_LIST_LABELS.blockedDomains}
               className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
               value={blockedDomains}
               disabled={writeDisabled}
-              onChange={(event) => setBlockedDomains(event.target.value)}
+              onChange={(event) => {
+                invalidateSimulation();
+                setBlockedDomains(event.target.value);
+              }}
             />
           </CardContent>
         </Card>
@@ -740,12 +1130,20 @@ export function PolicyEditor({
           <CardHeader>
             <CardTitle>Allowed tools</CardTitle>
           </CardHeader>
-          <CardContent>
+          <CardContent
+            tabIndex={-1}
+            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+          >
             <textarea
+              id={policyListInputId("allowedTools")}
+              aria-label={POLICY_LIST_LABELS.allowedTools}
               className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
               value={allowedTools}
               disabled={writeDisabled}
-              onChange={(event) => setAllowedTools(event.target.value)}
+              onChange={(event) => {
+                invalidateSimulation();
+                setAllowedTools(event.target.value);
+              }}
             />
           </CardContent>
         </Card>
@@ -753,12 +1151,20 @@ export function PolicyEditor({
           <CardHeader>
             <CardTitle>Blocked tools</CardTitle>
           </CardHeader>
-          <CardContent>
+          <CardContent
+            tabIndex={-1}
+            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+          >
             <textarea
+              id={policyListInputId("blockedTools")}
+              aria-label={POLICY_LIST_LABELS.blockedTools}
               className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
               value={blockedTools}
               disabled={writeDisabled}
-              onChange={(event) => setBlockedTools(event.target.value)}
+              onChange={(event) => {
+                invalidateSimulation();
+                setBlockedTools(event.target.value);
+              }}
             />
           </CardContent>
         </Card>
@@ -872,6 +1278,14 @@ export function PolicyEditor({
           </div>
         </CardContent>
       </Card>
+      <PolicyConflicts
+        conflicts={listConflicts}
+        canEdit={!writeDisabled}
+        removed={undoableRemoval?.occurrence ?? null}
+        onJump={jumpToOccurrence}
+        onRemove={removeOccurrence}
+        onUndo={undoRemoval}
+      />
 
         <PolicyImportExport
           currentPolicy={policy}
@@ -1002,6 +1416,176 @@ export function PolicyEditor({
 
       <Card>
         <CardHeader>
+          <CardTitle>Trace a rule through saved versions</CardTitle>
+          <CardDescription>
+            Read-only. Search a domain or tool to see when it entered, left, or moved between the allowed and blocked
+            lists. Inspecting a result never changes your unsaved edits.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              type="search"
+              value={ruleQuery}
+              onChange={(event) => setRuleQuery(event.target.value)}
+              placeholder="Search a domain or tool, e.g. api.safe-research.ai or domain:research-pro"
+              aria-label="Search saved rule history"
+              data-testid="rule-history-search"
+            />
+            <span
+              className="text-xs text-[hsl(var(--muted-foreground))]"
+              data-testid="rule-history-count"
+            >
+              {ruleMatches.length} of {ruleHistory.traces.length} rule(s) from {ruleHistory.versions.length} saved
+              version(s)
+            </span>
+          </div>
+
+          {ruleHistory.gaps.length > 0 ? (
+            <Alert className="border-amber-500/40 bg-amber-500/10" data-testid="rule-history-gaps">
+              <AlertTitle>Gaps in the available history</AlertTitle>
+              <AlertDescription>
+                <ul className="list-disc space-y-1 pl-4">
+                  {ruleHistory.gaps.map((gap) => (
+                    <li key={`${gap.reason}-${gap.newerVersion}-${gap.missingVersions.join(",")}`}>
+                      {describeHistoryGap(gap)}
+                    </li>
+                  ))}
+                </ul>
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
+          {ruleHistory.traces.length === 0 ? (
+            <p className="text-sm text-[hsl(var(--muted-foreground))]">
+              No saved rule history yet. Saved versions will appear here.
+            </p>
+          ) : ruleMatches.length === 0 ? (
+            <p className="text-sm text-[hsl(var(--muted-foreground))]" data-testid="rule-history-empty">
+              No saved rule matches “{ruleQuery}”. Try a shorter value or use a domain:/tool: prefix.
+            </p>
+          ) : (
+            <ul className="space-y-2">
+              {ruleMatches.map((trace) => {
+                const selected = trace.key === inspectedRuleKey;
+                return (
+                  <li
+                    key={trace.key}
+                    className={`rounded-lg border p-3 text-sm ${
+                      selected ? "border-[hsl(var(--accent)/0.6)] bg-[hsl(var(--accent)/0.05)]" : "border-[hsl(var(--border))]"
+                    }`}
+                    data-testid="rule-history-result"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        className="flex flex-wrap items-center gap-2 text-left"
+                        aria-expanded={selected}
+                        data-testid="rule-history-result-toggle"
+                        onClick={() => {
+                          if (selected) {
+                            setInspectedRuleKey(null);
+                            setInspectedVersion(null);
+                            return;
+                          }
+                          setInspectedRuleKey(trace.key);
+                          setInspectedVersion(ruleHistory.newestVersion);
+                        }}
+                      >
+                        <span className="rounded bg-[hsl(var(--muted)/0.5)] px-1.5 py-0.5 text-xs font-semibold uppercase">
+                          {trace.kind}
+                        </span>
+                        <span className="font-mono">{trace.value}</span>
+                      </button>
+                      <span className="text-xs text-[hsl(var(--muted-foreground))]">
+                        now: {describeRulePlacement(trace.currentPlacement)}
+                        {trace.hasGap ? " • gap in history" : ""}
+                      </span>
+                    </div>
+
+                    {selected ? (
+                      <div className="mt-3 space-y-2">
+                        <div className="flex flex-wrap items-center gap-1">
+                          {trace.initialVersion !== null ? (
+                            <Button
+                              size="sm"
+                              variant={inspectedVersion === trace.initialVersion ? "default" : "outline"}
+                              aria-pressed={inspectedVersion === trace.initialVersion}
+                              aria-label={`Inspect version ${trace.initialVersion}`}
+                              data-testid="rule-history-version-link"
+                              onClick={() => setInspectedVersion(trace.initialVersion)}
+                            >
+                              v{trace.initialVersion}
+                            </Button>
+                          ) : null}
+                          {trace.events.map((event) => (
+                            <Button
+                              key={`${event.version}-${event.change}`}
+                              size="sm"
+                              variant={inspectedVersion === event.version ? "default" : "outline"}
+                              aria-pressed={inspectedVersion === event.version}
+                              aria-label={`Inspect version ${event.version}`}
+                              data-testid="rule-history-version-link"
+                              onClick={() => setInspectedVersion(event.version)}
+                            >
+                              v{event.version}
+                            </Button>
+                          ))}
+                        </div>
+
+                        {inspectedVersion !== null ? (
+                          <p className="text-sm" data-testid="rule-history-version-state">
+                            v{inspectedVersion}: {describeRulePlacement(rulePlacementAtVersion(trace, inspectedVersion))}
+                          </p>
+                        ) : null}
+
+                        {trace.events.length === 0 ? (
+                          <p className="text-xs text-[hsl(var(--muted-foreground))]">
+                            No changes to this rule in the loaded history.
+                          </p>
+                        ) : (
+                          <ul className="space-y-1 text-xs">
+                            {trace.events.map((event) => (
+                              <li key={`${event.version}-${event.change}`} className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono font-semibold">v{event.version}</span>
+                                <span
+                                  className={
+                                    event.change === "added"
+                                      ? "text-emerald-400"
+                                      : event.change === "removed"
+                                        ? "text-red-400"
+                                        : "text-amber-400"
+                                  }
+                                >
+                                  {describeRuleEvent(event)}
+                                </span>
+                                {event.exact ? null : (
+                                  <span className="text-[hsl(var(--muted-foreground))]">
+                                    (at or before v{event.version}; history gap)
+                                  </span>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
+          {searchRuleTraces(ruleHistory, ruleQuery).length > ruleMatches.length ? (
+            <p className="text-xs text-[hsl(var(--muted-foreground))]">
+              Showing the first {ruleMatches.length} matches. Narrow the search to see the rest.
+            </p>
+          ) : null}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
           <CardTitle>Simulate before saving</CardTitle>
           <CardDescription>
             Dry-run the unsaved draft against demo scenarios (and optionally your recent audit actions) to compare
@@ -1010,7 +1594,14 @@ export function PolicyEditor({
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="flex flex-wrap items-center gap-3">
-            <Button onClick={runSimulation} disabled={writeDisabled || simulating}>
+            <Button
+              onClick={runSimulation}
+              disabled={
+                writeDisabled ||
+                simulating ||
+                simulationLifecycle.status === "pending"
+              }
+            >
               {simulating ? "Simulating..." : "Run simulation"}
             </Button>
             <label className="flex items-center gap-2 text-sm text-[hsl(var(--muted-foreground))]">
@@ -1018,7 +1609,10 @@ export function PolicyEditor({
                 type="checkbox"
                 checked={includeAudit}
                 disabled={writeDisabled || simulating}
-                onChange={(event) => setIncludeAudit(event.target.checked)}
+                onChange={(event) => {
+                  invalidateSimulation();
+                  setIncludeAudit(event.target.checked);
+                }}
               />
               Include recent audit sample
             </label>
@@ -1040,7 +1634,7 @@ export function PolicyEditor({
       </Card>
 
       <div className="flex gap-2">
-        <Button onClick={savePolicy} disabled={saveDisabled}>Save Policy</Button>
+        <Button data-testid="save-policy-button" onClick={savePolicy} disabled={saveDisabled}>Save Policy</Button>
         <Button
           data-testid="validate-draft-button"
           variant="outline"
@@ -1060,14 +1654,14 @@ export function PolicyEditor({
         <Button variant="outline" onClick={loadHistory} disabled={loading}>Reload History</Button>
       </div>
 
-      {validationGate.status === "valid" ? (
+      {visibleValidationGate.status === "valid" ? (
         <Alert className="border-emerald-500/40 bg-emerald-500/10" data-testid="policy-validation-status">
           <AlertTitle>Draft validated</AlertTitle>
           <AlertDescription>
             The validate route accepted this exact document. Activation is unlocked until you edit the draft.
           </AlertDescription>
         </Alert>
-      ) : validationGate.status === "invalid" ? (
+      ) : visibleValidationGate.status === "invalid" ? (
         <Alert className="border-red-500/40 bg-red-500/10" data-testid="policy-validation-status">
           <AlertTitle>Validation failed — activation is disabled</AlertTitle>
           <AlertDescription>
@@ -1076,7 +1670,7 @@ export function PolicyEditor({
               unmodified.
             </p>
             <ul className="mt-2 list-disc space-y-1 pl-4">
-              {buildValidationDisplayErrors(validationGate).map((error) => (
+              {buildValidationDisplayErrors(visibleValidationGate).map((error) => (
                 <li key={error} className="break-words font-mono text-xs">
                   {error}
                 </li>
@@ -1104,6 +1698,15 @@ export function PolicyEditor({
               <Button
                 size="sm"
                 variant="outline"
+                onClick={prepareConflictMerge}
+                disabled={loading}
+                data-testid="reconcile-policy-conflict-button"
+              >
+                Reconcile local changes
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
                 onClick={discardLocalChangesAndReload}
                 disabled={loading}
                 data-testid="reload-latest-policy-button"
@@ -1117,6 +1720,107 @@ export function PolicyEditor({
                 disabled={loading}
               >
                 Dismiss
+              </Button>
+            </div>
+          </AlertDescription>
+        </Alert>
+      ) : null}
+
+      {mergePreview && mergeResult ? (
+        <Alert className="border-amber-500/40 bg-amber-500/10" data-testid="policy-merge-preview">
+          <AlertTitle>Three-way merge preview against v{mergePreview.latestVersion}</AlertTitle>
+          <AlertDescription>
+            <p>
+              Non-overlapping changes are preselected. Review any overlapping fields below. Applying this
+              preview only updates the unsaved draft; it does not save or activate the policy.
+            </p>
+            {autoMergedFields.length > 0 ? (
+              <div className="mt-2" data-testid="policy-merge-auto-changes">
+                <p className="font-medium">Automatically selected changes:</p>
+                <ul className="list-disc pl-5">
+                  {autoMergedFields.map((field) => {
+                    const localChanged =
+                      JSON.stringify(mergePreview.basePolicy[field]) !==
+                      JSON.stringify(mergePreview.localPolicy[field]);
+                    const serverChanged =
+                      JSON.stringify(mergePreview.basePolicy[field]) !==
+                      JSON.stringify(mergePreview.latestPolicy[field]);
+                    const source =
+                      localChanged && serverChanged
+                        ? "Both operators made the same change"
+                        : localChanged
+                          ? "Local change"
+                          : "Server change";
+                    return (
+                      <li key={field}>
+                        {source}: {POLICY_MERGE_FIELD_LABELS[field]} —{" "}
+                        <code>{formatMergeValue(mergeResult.policy[field])}</code>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ) : null}
+            {mergeResult.conflicts.length === 0 ? (
+              <p className="mt-2">No overlapping field changes were found.</p>
+            ) : (
+              <div className="mt-3 space-y-3">
+                {mergeResult.conflicts.map((mergeConflict) => {
+                  const choice = mergePreview.choices[mergeConflict.field] ?? "server";
+                  return (
+                    <fieldset
+                      key={mergeConflict.field}
+                      className="rounded-md border border-[hsl(var(--border))] p-3"
+                    >
+                      <legend className="px-1 font-medium">
+                        {POLICY_MERGE_FIELD_LABELS[mergeConflict.field]}
+                      </legend>
+                      <label className="mt-1 flex items-start gap-2">
+                        <input
+                          type="radio"
+                          name={`merge-choice-${mergeConflict.field}`}
+                          data-testid={`merge-local-${mergeConflict.field}`}
+                          checked={choice === "local"}
+                          onChange={() => chooseMergeValue(mergeConflict.field, "local")}
+                        />
+                        <span>
+                          Keep local: <code>{formatMergeValue(mergeConflict.localValue)}</code>
+                        </span>
+                      </label>
+                      <label className="mt-1 flex items-start gap-2">
+                        <input
+                          type="radio"
+                          name={`merge-choice-${mergeConflict.field}`}
+                          data-testid={`merge-server-${mergeConflict.field}`}
+                          checked={choice === "server"}
+                          onChange={() => chooseMergeValue(mergeConflict.field, "server")}
+                        />
+                        <span>
+                          Keep server: <code>{formatMergeValue(mergeConflict.serverValue)}</code>
+                        </span>
+                      </label>
+                    </fieldset>
+                  );
+                })}
+              </div>
+            )}
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                onClick={applyConflictMerge}
+                disabled={loading}
+                data-testid="apply-policy-merge-button"
+              >
+                Use merged draft
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setMergePreview(null)}
+                disabled={loading}
+                data-testid="cancel-policy-merge-button"
+              >
+                Cancel
               </Button>
             </div>
           </AlertDescription>

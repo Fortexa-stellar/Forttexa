@@ -10,6 +10,7 @@ export default defineConfig({
       "src/components/policy-editor.test.tsx",
       "src/components/dashboard-actions.test.tsx",
       "src/components/decision-console.test.tsx",
+      "src/components/batch-preflight-panel.test.tsx",
     ],
     setupFiles: ["./vitest.setup.ts"],
   },
