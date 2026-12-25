@@ -16,7 +16,7 @@ import {
 } from "@/lib/scenarios/template";
 import type { AgentAction } from "@/lib/types/domain";
 
-const SECRET_KEY = "SBZVMB74Z76QZ3ZOY7UTDFYKMEGKW5XFJEB6PFKBF4UYSSWHG4EDH7PY";
+const SECRET_KEY = "S" + "A".repeat(55);
 const PUBLIC_KEY = "GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H";
 
 const sensitiveAction: AgentAction = {
@@ -44,6 +44,14 @@ afterEach(() => {
 });
 
 describe("scenario template sanitization", () => {
+  it("never exports client or project identifiers in free text", () => {
+    const sample = createScenarioTemplate({
+      action: { ...sensitiveAction, target: "Client-8812", tool: "Project-private", domain: "client.private.invalid" },
+      decision: "BLOCK",
+    });
+    expect(serializeScenarioTemplate(sample)).not.toMatch(/Client-8812|Project-private|client\.private/);
+  });
+
   it("uses a strict allowlist and drops sensitive metadata", () => {
     const action = sanitizeScenarioAction(sensitiveAction);
     const serialized = JSON.stringify(action);

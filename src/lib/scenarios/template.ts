@@ -76,13 +76,13 @@ export function sanitizeScenarioAction(action: AgentAction): AgentAction {
     id: "synthetic-action",
     name: "Synthetic action",
     kind: action.kind,
-    target: sanitizePrivateText(action.target),
-    domain: sanitizePrivateText(action.domain),
+    target: "synthetic-operator.invalid G_SYNTHETIC_ACCOUNT",
+    domain: action.kind === "transfer" ? "workers.fortexa-demo.stellar" : "api.safe-research.ai",
     amountXLM: action.amountXLM,
   };
 
   if (typeof action.tool === "string" && action.tool.length > 0) {
-    allowed.tool = sanitizePrivateText(action.tool);
+    allowed.tool = action.kind === "transfer" ? "settlement-worker" : "research-pro";
   }
 
   if (typeof action.outputPreview === "string" && action.outputPreview.length > 0) {
