@@ -86,6 +86,7 @@ vi.mock("react", async () => {
       }
       return [states[currentIndex], setters[currentIndex]];
     },
+    useLayoutEffect: (effect: () => void) => effect(),
     useEffect: (effect: () => void) => {
       effectCbs.push(effect);
       mockEffectCb = effect;
@@ -370,10 +371,10 @@ function setupSelectiveFetch(options: {
 }
 
 // Additional state slots appended after the existing PolicyEditor hooks.
-const RESTORE_VERSION_INDEX = 39;
-const RESTORE_SELECTED_INDEX = 40;
-const RESTORE_PREVIEW_INDEX = 41;
-const RESTORE_STATUS_INDEX = 42;
+const RESTORE_VERSION_INDEX = 38;
+const RESTORE_SELECTED_INDEX = 39;
+const RESTORE_PREVIEW_INDEX = 40;
+const RESTORE_STATUS_INDEX = 41;
 
 function changeInput(tree: Tree | undefined, value: string) {
   expect(tree).toBeDefined();
@@ -799,9 +800,9 @@ describe("PolicyEditor activation gate", () => {
 });
 
 // State slot indices added by the read-only rule history panel.
-const RULE_QUERY_INDEX = 29;
-const INSPECTED_RULE_INDEX = 30;
-const INSPECTED_VERSION_INDEX = 31;
+const RULE_QUERY_INDEX = 28;
+const INSPECTED_RULE_INDEX = 29;
+const INSPECTED_VERSION_INDEX = 30;
 
 const TRACE_HISTORY = [
   {
@@ -856,7 +857,7 @@ describe("PolicyEditor validation error navigation", () => {
   it("renders a keyboard-accessible error summary, opens the section and focuses the control", async () => {
     await validateWithFieldErrors();
 
-    let tree = renderEditor();
+    const tree = renderEditor();
     const alert = findByTestId(tree, "policy-validation-status");
     expect(treeText(alert)).toContain("perTxCapXLM: Too small: expected number to be >0");
     expect(treeText(alert)).toContain("memoRequiredDestinations.4: Too small: expected string to have >=3 characters");
@@ -963,7 +964,6 @@ describe("PolicyEditor validation error navigation", () => {
     await flush();
 
     click(findByTestId(renderEditor(), "validate-draft-button"));
-    pending[0]!;
     click(findByTestId(renderEditor(), "validate-draft-button"));
     expect(pending).toHaveLength(2);
 

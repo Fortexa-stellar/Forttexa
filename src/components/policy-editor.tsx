@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { History } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -288,7 +288,7 @@ export function PolicyEditor({
   // Mutable box: lets the latest validation request win, and lets a response
   // detect that the draft changed (for example, a conflicting row was removed)
   // while validation was in flight.
-  const [validationTracker] = useState<{ seq: number; latestDraftKey: string | null }>({
+  const validationTracker = useRef<{ seq: number; latestDraftKey: string | null }>({
     seq: 0,
     latestDraftKey: null,
   });
@@ -521,7 +521,9 @@ export function PolicyEditor({
   }
 
   // Keep the latest draft key readable by an in-flight validation response.
-  validationTracker.latestDraftKey = currentDraftKey;
+  useLayoutEffect(() => {
+    validationTracker.current.latestDraftKey = currentDraftKey;
+  }, [currentDraftKey]);
   /** Error summary for the visible gate; stale validation results are hidden. */
   const validationSummary = policy ? buildValidationSummary(visibleValidationGate, policy) : [];
 
@@ -924,8 +926,8 @@ export function PolicyEditor({
     }
 
     const draftKey = serializePolicyDraft(buildDraftPolicy(policy));
-    validationTracker.seq += 1;
-    const requestSeq = validationTracker.seq;
+    validationTracker.current.seq += 1;
+    const requestSeq = validationTracker.current.seq;
     setValidationGate({ ...INITIAL_POLICY_VALIDATION_GATE, status: "validating", draftKey });
     try {
       const response = await fetch("/api/policy/validate", {
@@ -936,14 +938,14 @@ export function PolicyEditor({
       const payload = (await response.json().catch(() => ({}))) as unknown;
       // Discard stale responses: a newer request or any draft edit (for example,
       // removing a conflicting row) invalidates this result.
-      if (requestSeq !== validationTracker.seq || draftKey !== validationTracker.latestDraftKey) {
+      if (requestSeq !== validationTracker.current.seq || draftKey !== validationTracker.current.latestDraftKey) {
         return false;
       }
       const gate = applyValidateResponse(draftKey, response.ok, payload);
       setValidationGate(gate);
       return gate.status === "valid";
     } catch (error) {
-      if (requestSeq !== validationTracker.seq || draftKey !== validationTracker.latestDraftKey) {
+      if (requestSeq !== validationTracker.current.seq || draftKey !== validationTracker.current.latestDraftKey) {
         return false;
       }
       const gate = applyValidateResponse(draftKey, false, {
