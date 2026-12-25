@@ -14,7 +14,11 @@ import {
   type MetricObservation,
 } from "@/lib/observability/metric-intervals";
 import { SubmitLeasePanel } from "@/components/submit-lease-panel";
-import type { MetricsSnapshot, OpsCounters } from "@/lib/observability/metrics";
+import {
+  getSlowRoutesRanking,
+  type MetricsSnapshot,
+  type OpsCounters,
+} from "@/lib/observability/metrics";
 import {
   ANALYZER_AVAILABILITY_WINDOWS,
   DEFAULT_ANALYZER_AVAILABILITY_WINDOW,
@@ -385,6 +389,13 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
     return [...metrics.routes]
       .sort((left, right) => right.totalCount - left.totalCount)
       .slice(0, 5);
+  }, [metrics]);
+
+  const slowRoutes = useMemo(() => {
+    if (!metrics) {
+      return [];
+    }
+    return getSlowRoutesRanking(metrics.routes ?? []);
   }, [metrics]);
 
   // Allow/deny, rate-limit and submit-failure totals are read straight off the

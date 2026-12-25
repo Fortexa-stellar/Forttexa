@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 
 import { defaultPolicyConfig, readAmountStroops, validateNoDuplicateRules } from "@/lib/policy/engine";
+import { parseStoredPolicy } from "@/lib/policy/migrations";
 import { runWithDatabase } from "@/lib/storage/db";
 import { getFortexaStoreDir, getFortexaStorePath } from "@/lib/storage/paths";
 import type { PolicyConfig } from "@/lib/types/domain";

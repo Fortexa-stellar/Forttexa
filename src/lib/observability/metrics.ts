@@ -350,6 +350,68 @@ export function getOpsCounters(): OpsCounters {
   };
 }
 
+/**
+ * Minimum number of samples a route×method bucket must have before it is
+ * eligible for the slow-route ranking. Prevents isolating a single slow
+ * request from being mistaken for a systemic problem.
+ */
+export const SLOW_ROUTE_MIN_SAMPLES = 5;
+
+/**
+ * Maximum number of entries in the slow-route ranking. Bounded so the
+ * operator UI never has to render an unbounded table.
+ */
+export const SLOW_ROUTE_MAX_RANK = 10;
+
+/** One ranked entry in the slow-route summary. */
+export interface SlowRouteEntry {
+  route: string;
+  method: string;
+  p95DurationMs: number;
+  avgDurationMs: number;
+  totalCount: number;
+  rank: number;
+}
+
+/**
+ * Derive a bounded ranking of slow routes by p95 duration from the existing
+ * route and method buckets.
+ *
+ * - Only buckets with at least `SLOW_ROUTE_MIN_SAMPLES` samples are eligible,
+ *   so an isolated slow request cannot dominate the ranking.
+ * - Ranking is sorted by p95 descending, with deterministic tie ordering by
+ *   route then method.
+ * - The result is capped at `SLOW_ROUTE_MAX_RANK` entries.
+ * - Empty or reset buckets produce an empty ranking.
+ */
+export function getSlowRoutesRanking(routes: MetricsSnapshot["routes"]): SlowRouteEntry[] {
+  const eligible = routes.filter((r) => r.totalCount >= SLOW_ROUTE_MIN_SAMPLES);
+
+  const ranked = eligible
+    .sort((left, right) => {
+      // Primary: p95 descending
+      if (right.p95DurationMs !== left.p95DurationMs) {
+        return right.p95DurationMs - left.p95DurationMs;
+      }
+      // Tie-break: route ascending, then method ascending (deterministic).
+      if (left.route !== right.route) {
+        return left.route < right.route ? -1 : 1;
+      }
+      return left.method < right.method ? -1 : 1;
+    })
+    .slice(0, SLOW_ROUTE_MAX_RANK)
+    .map((r, index) => ({
+      route: r.route,
+      method: r.method,
+      p95DurationMs: r.p95DurationMs,
+      avgDurationMs: r.avgDurationMs,
+      totalCount: r.totalCount,
+      rank: index + 1,
+    }));
+
+  return ranked;
+}
+
 export type MetricsSnapshot = ReturnType<typeof getMetricsSnapshot>;
 
 export function getMetricsSnapshot(now?: number | Date | string | (() => number | Date | string)) {
@@ -401,6 +463,8 @@ export function getMetricsSnapshot(now?: number | Date | string | (() => number 
     { totalCount: 0, errorCount: 0 }
   );
 
+  const slowRoutes = getSlowRoutesRanking(byRoute);
+
   return {
     service: "fortexa",
     timestamp: new Date().toISOString(),
@@ -411,6 +475,7 @@ export function getMetricsSnapshot(now?: number | Date | string | (() => number 
     counters: getOpsCounters(),
     routes: byRoute,
     recent,
+    slowRoutes,
   };
 }
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Download, Upload } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -28,13 +28,53 @@ type ImportState =
   | { status: "idle" }
   | { status: "validating"; content: string }
   | { status: "error"; error: string }
-  | { status: "diff_preview"; document: PolicyExport; activePolicy: PolicyConfig; jsonContent: string }
+  | {
+      status: "diff_preview";
+      document: PolicyExport;
+      activePolicy: PolicyConfig;
+      fileIdentity: string;
+      baselineVersion: number;
+      jsonContent: string;
+      simulation?: SimulationPreview | null;
+      stale: boolean;
+    }
   | {
       status: "export_preview";
       document: PortableSettingsExport;
       excludedPaths: string[];
       roundTripValid: boolean;
     };
+
+interface SimulationPreview {
+  policyVersion: number;
+  report: {
+    cases: Array<{
+      id: string;
+      label: string;
+      source: string;
+      current: { decision: string; triggeredPolicies: Array<{ code: string }> };
+      proposed: { decision: string; triggeredPolicies: Array<{ code: string }> };
+      changed: boolean;
+    }>;
+    summary: {
+      total: number;
+      changed: number;
+      currentCounts: Record<string, number>;
+      proposedCounts: Record<string, number>;
+    };
+  };
+  changedByDecision: Array<{
+    from: string;
+    to: string;
+    cases: Array<{
+      id: string;
+      label: string;
+      source: string;
+      currentRuleCodes: string[];
+      proposedRuleCodes: string[];
+    }>;
+  }>;
+}
 
 export function PolicyImportExport({
   currentPolicy,
@@ -98,6 +138,85 @@ export function PolicyImportExport({
   }
 
   /**
+   * Run a read-only simulation of the candidate policy against the active
+   * policy using the seeded scenarios, with audit sampling off.
+   */
+  async function runSimulationPreview(
+    document: PolicyExport,
+    activePolicy: PolicyConfig,
+    activeVersion: number,
+  ): Promise<SimulationPreview | null> {
+    try {
+      const response = await fetch("/api/policy/simulate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          policy: document.policy,
+          includeAudit: false,
+        }),
+      });
+
+      if (!response.ok) {
+        return null;
+      }
+
+      const payload = await response.json() as {
+        report: SimulationPreview["report"];
+        policyVersion?: number;
+      };
+
+      return {
+        policyVersion: payload.policyVersion ?? activeVersion,
+        report: payload.report,
+        changedByDecision: groupByDecisionChange(payload.report.cases),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Detect when the baseline policy version changes while a preview is shown,
+   * and mark the simulation results as stale so the operator knows to refresh.
+   */
+  useEffect(() => {
+    if (importState.status !== "diff_preview") return;
+
+    const baselineVersion = importState.baselineVersion;
+
+    let cancelled = false;
+    const timer: ReturnType<typeof setTimeout> = setInterval(checkBaseline, 5000);
+
+    async function checkBaseline() {
+      try {
+        const response = await fetch("/api/policy", { cache: "no-store" });
+        if (!response.ok) return;
+        const active = (await response.json()) as { version?: number };
+        if (
+          !cancelled &&
+          typeof active.version === "number" &&
+          active.version !== baselineVersion
+        ) {
+          setImportState((prev) =>
+            prev.status === "diff_preview"
+              ? { ...prev, stale: true }
+              : prev,
+          );
+        }
+      } catch {
+        // Ignore network errors during baseline checks.
+      }
+    }
+
+    checkBaseline();
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [importState.status]);
+
+  /**
    * Validate and parse imported JSON
    */
   function handleFileSelect(event: React.ChangeEvent<HTMLInputElement>) {
@@ -149,11 +268,20 @@ export function PolicyImportExport({
           return;
         }
 
+        const fileIdentity = computeFileIdentity(content);
+
+        // Run the simulation preview with audit sampling off.
+        const simulation = await runSimulationPreview(result.document, active.policy, active.version);
+
         setImportState({
           status: "diff_preview",
           document: result.document,
           activePolicy: active.policy,
+          fileIdentity,
+          baselineVersion: active.version,
           jsonContent: content,
+          simulation,
+          stale: false,
         });
       } catch (err) {
         setImportState({
@@ -330,6 +458,8 @@ export function PolicyImportExport({
   if (importState.status === "diff_preview") {
     const diff = generatePolicyDiff(importState.activePolicy, importState.document.policy);
     const grouped = groupDiffChanges(diff);
+    const simulation = importState.simulation;
+    const isStale = importState.stale;
 
     return (
       <Card className="border-amber-500/40 bg-amber-500/5">
@@ -359,6 +489,73 @@ export function PolicyImportExport({
               </span>
             )}
           </div>
+
+          {/* Simulation preview */}
+          {simulation && (
+            <section className={`border border-[hsl(var(--border))]/50 rounded-lg p-4 bg-[hsl(var(--muted))/0.3] ${isStale ? "border-red-500/40 bg-red-500/10" : ""}`}>
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-[hsl(var(--muted-foreground))] mb-3">
+                Payment decision preview (read-only)
+              </h3>
+              {isStale && (
+                <p className="text-xs text-red-500 font-medium mb-1">
+                  Simulation results are stale — the imported file or baseline
+                  policy has changed. Re-select the file to regenerate.
+                </p>
+              )}
+              <p className="text-xs text-[hsl(var(--muted-foreground))] mb-3">
+                Evaluated {simulation.report.summary.total} seeded scenarios against the active policy
+                (v{simulation.policyVersion}) with audit sampling off.{" "}
+                <span className="font-semibold">{simulation.report.summary.changed}</span>
+                scenario(s) would change decision.
+              </p>
+
+              {simulation.changedByDecision.length === 0 ? (
+                <p className="text-xs text-[hsl(var(--muted-foreground))]">No payment decisions would change.</p>
+              ) : (
+                <div className="space-y-2">
+                  {simulation.changedByDecision.map((group) => (
+                    <div key={`${group.from}→${group.to}`} className="rounded border border-[hsl(var(--border))]/50 p-3">
+                      <div className="flex items-center gap-2 mb-1">
+                        <span className="text-xs font-medium text-[hsl(var(--muted-foreground))] uppercase">
+                          {group.from.replace("_", " ")}
+                        </span>
+                        <span className="text-[hsl(var(--accent-foreground))] bg-[hsl(var(--accent))/15] px-2 py-0.5 rounded text-[hsl(var(--accent-foreground))] text-xs font-semibold">
+                          →
+                        </span>
+                        <span className="text-xs font-medium text-[hsl(var(--muted-foreground))] uppercase">
+                          {group.to.replace("_", " ")}
+                        </span>
+                      </div>
+                      <ul className="space-y-1 text-xs">
+                        {group.cases.map((c) => (
+                          <li key={c.id} className="flex flex-col gap-1">
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono text-[hsl(var(--muted-foreground))]">{c.label}</span>
+                              <span className="text-[hsl(var(--muted-foreground))] opacity-70">({c.source})</span>
+                            </div>
+                            <div className="ml-2 flex flex-col gap-0.5">
+                              <div className="flex gap-2">
+                                <span className="text-[hsl(var(--muted-foreground))] text-[10px]">Current rules:</span>
+                                <span className="font-mono text-[10px] text-[hsl(var(--foreground))]">
+                                  {c.currentRuleCodes.join(", ") || "none"}
+                                </span>
+                              </div>
+                              <div className="flex gap-2">
+                                <span className="text-[hsl(var(--muted-foreground))] text-[10px]">Proposed rules:</span>
+                                <span className="font-mono text-[10px] text-[hsl(var(--foreground))]">
+                                  {c.proposedRuleCodes.join(", ") || "none"}
+                                </span>
+                              </div>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
 
           {/* Grouped changes */}
           <div className="space-y-4">
@@ -397,7 +594,7 @@ export function PolicyImportExport({
           <div className="flex gap-2 pt-4">
             <Button
               onClick={approveImport}
-              disabled={importing || !isOperator}
+              disabled={importing || !isOperator || isStale}
               className="gap-2"
             >
               {importing ? "Importing..." : "Import & Save"}
@@ -414,7 +611,44 @@ export function PolicyImportExport({
   return null;
 }
 
-// ── Helper functions ────────────────────────────────────────────────
+// ── Helper functions (exported for testing) ────────────────────────────────────────────────
+
+export function computeFileIdentity(content: string): string {
+  let hash = 0;
+  for (let i = 0; i < content.length; i++) {
+    const char = content.charCodeAt(i);
+    hash = (hash << 5) - hash + char;
+    hash |= 0;
+  }
+  return String(hash);
+}
+
+export function groupByDecisionChange(cases: SimulationPreview["report"]["cases"]): SimulationPreview["changedByDecision"] {
+  const grouped = new Map<string, SimulationPreview["changedByDecision"][number]>();
+
+  for (const c of cases) {
+    if (!c.changed) continue;
+    const key = `${c.current.decision}→${c.proposed.decision}`;
+    let group = grouped.get(key);
+    if (!group) {
+      group = {
+        from: c.current.decision,
+        to: c.proposed.decision,
+        cases: [],
+      };
+      grouped.set(key, group);
+    }
+    group.cases.push({
+      id: c.id,
+      label: c.label,
+      source: c.source,
+      currentRuleCodes: c.current.triggeredPolicies.map((p) => p.code),
+      proposedRuleCodes: c.proposed.triggeredPolicies.map((p) => p.code),
+    });
+  }
+
+  return Array.from(grouped.values());
+}
 
 function getChangeStyle(type: string): string {
   const styles: Record<string, string> = {

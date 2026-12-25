@@ -1,10 +1,12 @@
 import { evaluateDecision } from "@/lib/decision/engine";
 import { defaultPolicyConfig } from "@/lib/policy/engine";
+import { getPolicyConfig } from "@/lib/storage/policy-store";
 import { defaultDailyUsage, demoScenarios } from "@/lib/scenarios/seed";
 import type {
   DecisionResult,
   DecisionType,
   PolicyConfig,
+  PolicyTrigger,
   Scenario,
 } from "@/lib/types/domain";
 
@@ -167,6 +169,108 @@ export async function buildScenarioCoverageMatrix(params: {
   }
 
   return { policyVersion: params.policyVersion, actions, outcomes, cells };
+}
+
+/**
+ * One scenario evaluated under both the demo (seed) policy and the active
+ * policy, joined by scenario id. Used by the comparison view.
+ */
+export interface ScenarioComparisonResult {
+  scenario: Scenario;
+  /** Expectation declared by the seed. */
+  expected: DecisionType;
+  /** Decision produced by the deterministic catalog (demo) policy. */
+  demo: DecisionType;
+  /** Decision produced by the active policy. */
+  active: DecisionType;
+  /** Policy trigger codes that fired under the demo (catalog) policy - full
+   *  trigger coverage so operators can compare which rules fired in each run. */
+  demoRuleCodes: string[];
+  /** Policy trigger codes that fired under the active policy - full trigger
+   *  coverage. */
+  activeRuleCodes: string[];
+  /** Rule codes that differ between demo and active evaluations. */
+  changedRuleCodes: string[];
+  /** True when the active decision differs from the demo decision. */
+  changed: boolean;
+  /** True when the active-policy evaluation could not be performed and the
+   *  result falls back to the demo decision. */
+  fallback: boolean;
+  /** Full engine result from the active policy evaluation. */
+  result: DecisionResult;
+}
+
+/**
+ * Outcome of evaluating the seed pack against the active policy. Includes the
+ * active policy version so operators can see which ruleset produced the results.
+ */
+export interface ScenarioPackComparison {
+  policyVersion: number;
+  evaluations: ScenarioComparisonResult[];
+  /** True when the active-policy evaluation could not be performed and all
+   *  results fall back to the demo decision. */
+  fallback: boolean;
+}
+
+/**
+ * Evaluate every seeded scenario against both the deterministic catalog policy
+ * (demo) and the active policy, using one consistent usage snapshot. Returns
+ * the active policy version alongside the joined results.
+ *
+ * Pure read-only computation: never consumes usage, never appends audit
+ * records, never prepares payments. If the active policy cannot be read, the
+ * comparison still returns demo results with active set to the demo decision
+ * so the catalog stays available.
+ */
+export async function evaluateScenarioCatalogAgainstActivePolicy(): Promise<
+  ScenarioPackComparison
+> {
+  const usage = defaultDailyUsage;
+  const demoEvals = await evaluateScenarioCatalog();
+
+  let activePolicy: PolicyConfig;
+  let policyVersion = 1;
+  let fallback = false;
+  try {
+    const current = await getPolicyConfig();
+    activePolicy = current.policy;
+    policyVersion = current.version;
+  } catch {
+    // Keep the demo available when the comparison fails: fall back to the
+    // deterministic policy so the catalog still renders.
+    activePolicy = scenarioEvaluationPolicy;
+    fallback = true;
+  }
+
+  const evaluations: ScenarioComparisonResult[] = [];
+  for (const demo of demoEvals) {
+    const result = await evaluateDecision(
+      demo.scenario.action,
+      activePolicy,
+      usage,
+    );
+    const activeDecision = result.decision;
+    const activeRuleCodes = result.triggeredPolicies.map((t) => t.code);
+    const demoRuleCodes = demo.result.triggeredPolicies.map((t) => t.code);
+    const changedRuleCodes = activeRuleCodes.filter(
+      (code) => !demoRuleCodes.includes(code),
+    );
+
+    evaluations.push({
+      scenario: demo.scenario,
+      expected: demo.expected,
+      demo: demo.actual,
+      active: activeDecision,
+      demoRuleCodes,
+      activeRuleCodes,
+      changedRuleCodes,
+      changed: activeDecision !== demo.actual,
+      fallback,
+      result,
+    });
+  }
+
+  return { policyVersion, evaluations, fallback };
 }
 
 /** Human-readable drift report for one evaluation, including engine rule ids. */

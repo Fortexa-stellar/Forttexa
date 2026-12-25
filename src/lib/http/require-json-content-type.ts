@@ -1,16 +1,16 @@
-/**
- * Guard that ensures a request declares a JSON content type.
- */
-export function requireJsonContentType(
-  request: Request,
-): { ok: true } | { ok: false; error: string } {
+import type { NextRequest } from "next/server";
+
+export type RequireJsonContentTypeResult =
+  | { ok: true }
+  | { ok: false; error: string };
+
+export function requireJsonContentType(request: NextRequest): RequireJsonContentTypeResult {
   const contentType = request.headers.get("content-type") ?? "";
-  const normalized = contentType.toLowerCase().split(";")[0]?.trim() ?? "";
-  if (normalized === "application/json" || normalized.endsWith("+json")) {
-    return { ok: true };
+  if (!contentType.includes("application/json")) {
+    return {
+      ok: false,
+      error: "Unsupported media type. Expected application/json.",
+    };
   }
-  return {
-    ok: false,
-    error: "Content-Type must be application/json.",
-  };
+  return { ok: true };
 }

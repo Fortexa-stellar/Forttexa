@@ -22,6 +22,16 @@ export function getFortexaStorePath(fileName: string) {
   return path.join(getFortexaStoreDir(), fileName);
 }
 
+export function getDbPath() {
+  return path.join(getFortexaStoreDir(), "policy.db");
+}
+
+export function getStoragePaths() {
+  return {
+    dataDir: getFortexaStoreDir(),
+  };
+}
+
 export type StoragePathRejectionReason =
   | "empty_path"
   | "parent_traversal"

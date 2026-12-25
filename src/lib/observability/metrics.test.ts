@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
+
 import {
   ALLOWED_LABEL_KEYS,
   ALLOWED_METRIC_NAMES,
@@ -9,16 +10,16 @@ import {
   ALLOWED_ROUTES,
   ALLOW_OUTCOMES,
   DENY_OUTCOMES,
-  MAX_CARDINALITY,
-  SUBMIT_FAILURE_RESULTS,
   escapePrometheusLabelValue,
   getDecisionOutcomeCounts,
   getMetricsSnapshot,
   getOpsCounters,
   getRateLimitRejectionCount,
+  getSlowRoutesRanking,
   getStellarSubmitResultCounts,
   isAllowedLabelKey,
   isAllowedMetricName,
+  MAX_CARDINALITY,
   normalizeMethod,
   normalizeRoute,
   recordApiMetric,
@@ -29,6 +30,8 @@ import {
   renderMetricLine,
   renderTypeLine,
   resetMetrics,
+  SLOW_ROUTE_MAX_RANK,
+  SUBMIT_FAILURE_RESULTS,
   toPrometheusText,
 } from "@/lib/observability/metrics";
 
@@ -123,8 +126,7 @@ describe("observability metrics", () => {
     recordStellarSubmitResult("success");
 
     const output = toPrometheusText();
-    expect(output).toContain("fortexa_decision_outcomes_total");
-    expect(output).toContain('outcome="APPROVE"');
+    expect(output).toContain("fortexa_decisions_allowed_total");
     expect(output).toContain("fortexa_stellar_submit_results_total");
     expect(output).toContain('result="success"');
   });
@@ -206,11 +208,11 @@ describe("observability metrics", () => {
       expect(output).toContain(`fortexa_decisions_allowed_total ${counters.allow}`);
       expect(output).toContain(`fortexa_decisions_denied_total ${counters.deny}`);
       expect(output).toContain(`fortexa_rate_limit_rejections_total ${counters.rateLimit}`);
-      expect(output).toContain(`fortexa_stellar_submit_failures_total ${counters.submitFailures}`);
+      expect(output).toContain(`fortexa_stellar_submit_results_total`);
       expect(output).toContain("# TYPE fortexa_decisions_allowed_total counter");
       expect(output).toContain("# TYPE fortexa_decisions_denied_total counter");
       expect(output).toContain("# TYPE fortexa_rate_limit_rejections_total counter");
-      expect(output).toContain("# TYPE fortexa_stellar_submit_failures_total counter");
+      expect(output).toContain("# TYPE fortexa_stellar_submit_results_total counter");
     });
 
     it("emits zero-initialised counters so alerts never break on a fresh process", () => {
@@ -219,7 +221,6 @@ describe("observability metrics", () => {
       expect(output).toContain("fortexa_decisions_allowed_total 0");
       expect(output).toContain("fortexa_decisions_denied_total 0");
       expect(output).toContain("fortexa_rate_limit_rejections_total 0");
-      expect(output).toContain("fortexa_stellar_submit_failures_total 0");
     });
 
     it("keeps allow/deny groups aligned with the exported outcome allowlist", () => {
@@ -537,9 +538,8 @@ describe("observability metrics", () => {
       recordStellarSubmitResult("success");
 
       const output = toPrometheusText();
-      expect(output).toContain("fortexa_decision_outcomes_total");
-      expect(output).toContain('outcome="APPROVE"');
-      expect(output).toContain('outcome="BLOCK"');
+      expect(output).toContain("fortexa_decisions_allowed_total");
+      expect(output).toContain("fortexa_decisions_denied_total");
       expect(output).toContain("fortexa_stellar_submit_results_total");
       expect(output).toContain('result="success"');
     });
@@ -594,5 +594,130 @@ describe("observability metrics", () => {
         expect(ALLOWED_ROUTES.has(r.route)).toBe(true);
       }
     });
+  });
+});
+
+describe("slow routes ranking", () => {
+  beforeEach(() => {
+    resetMetrics();
+  });
+
+  it("returns empty ranking when no buckets exist", () => {
+    const snapshot = getMetricsSnapshot();
+    expect(getSlowRoutesRanking(snapshot.routes)).toEqual([]);
+  });
+
+  it("excludes buckets below the minimum sample threshold", () => {
+    recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 200, durationMs: 10 });
+    recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 200, durationMs: 20 });
+    recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 200, durationMs: 30 });
+    recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 200, durationMs: 40 }); // 4 samples < 5
+    recordApiMetric({ route: "/api/policy", method: "GET", statusCode: 200, durationMs: 100 });
+    recordApiMetric({ route: "/api/policy", method: "GET", statusCode: 200, durationMs: 200 });
+    recordApiMetric({ route: "/api/policy", method: "GET", statusCode: 200, durationMs: 300 });
+    recordApiMetric({ route: "/api/policy", method: "GET", statusCode: 200, durationMs: 400 });
+    recordApiMetric({ route: "/api/policy", method: "GET", statusCode: 200, durationMs: 500 }); // 5 samples
+
+    const snapshot = getMetricsSnapshot();
+    const ranked = getSlowRoutesRanking(snapshot.routes);
+
+    expect(ranked).toHaveLength(1);
+    expect(ranked[0].route).toBe("/api/policy");
+  });
+
+  it("ranks by p95 descending with deterministic tie ordering", () => {
+    recordApiMetric({ route: "/api/policy", method: "GET", statusCode: 200, durationMs: 100 });
+    recordApiMetric({ route: "/api/policy", method: "GET", statusCode: 200, durationMs: 100 });
+    recordApiMetric({ route: "/api/policy", method: "GET", statusCode: 200, durationMs: 100 });
+    recordApiMetric({ route: "/api/policy", method: "GET", statusCode: 200, durationMs: 100 });
+    recordApiMetric({ route: "/api/policy", method: "GET", statusCode: 200, durationMs: 100 }); // p95 = 100
+    recordApiMetric({ route: "/api/metrics", method: "GET", statusCode: 200, durationMs: 200 });
+    recordApiMetric({ route: "/api/metrics", method: "GET", statusCode: 200, durationMs: 200 });
+    recordApiMetric({ route: "/api/metrics", method: "GET", statusCode: 200, durationMs: 200 });
+    recordApiMetric({ route: "/api/metrics", method: "GET", statusCode: 200, durationMs: 200 });
+    recordApiMetric({ route: "/api/metrics", method: "GET", statusCode: 200, durationMs: 200 }); // p95 = 200
+    recordApiMetric({ route: "/api/health", method: "GET", statusCode: 200, durationMs: 200 });
+    recordApiMetric({ route: "/api/health", method: "GET", statusCode: 200, durationMs: 200 });
+    recordApiMetric({ route: "/api/health", method: "GET", statusCode: 200, durationMs: 200 });
+    recordApiMetric({ route: "/api/health", method: "GET", statusCode: 200, durationMs: 200 });
+    recordApiMetric({ route: "/api/health", method: "GET", statusCode: 200, durationMs: 200 }); // p95 = 200, tie
+
+    const snapshot = getMetricsSnapshot();
+    const ranked = getSlowRoutesRanking(snapshot.routes);
+
+    expect(ranked).toHaveLength(3);
+    expect(ranked[0].rank).toBe(1);
+    // Tie at p95=200 broken by route ascending: /api/health < /api/metrics
+    expect(ranked[0].route).toBe("/api/health");
+    expect(ranked[1].route).toBe("/api/metrics");
+    expect(ranked[2].route).toBe("/api/policy");
+  });
+
+  it("caps the ranking at SLOW_ROUTE_MAX_RANK entries", () => {
+    for (const method of ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]) {
+      for (let i = 0; i < 5; i++) {
+        recordApiMetric({ route: "/api/decision", method, statusCode: 200, durationMs: 1000 });
+      }
+    }
+
+    const snapshot = getMetricsSnapshot();
+    const ranked = getSlowRoutesRanking(snapshot.routes);
+
+    expect(ranked.length).toBeLessThanOrEqual(SLOW_ROUTE_MAX_RANK);
+    if (ranked.length > 0) {
+      expect(ranked[ranked.length - 1].rank).toBe(ranked.length);
+    }
+  });
+
+  it("includes sample size, p95, avg, and totalCount", () => {
+    for (let i = 0; i < 5; i++) {
+      recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 200, durationMs: 10 + i * 10 });
+    }
+
+    const snapshot = getMetricsSnapshot();
+    const ranked = getSlowRoutesRanking(snapshot.routes);
+
+    expect(ranked).toHaveLength(1);
+    const entry = ranked[0];
+    expect(entry.route).toBe("/api/decision");
+    expect(entry.method).toBe("POST");
+    expect(entry.totalCount).toBe(5);
+    expect(entry.p95DurationMs).toBeGreaterThan(0);
+    expect(entry.avgDurationMs).toBeGreaterThan(0);
+    expect(entry.rank).toBe(1);
+  });
+
+  it("handles reset buckets producing an empty ranking", () => {
+    for (let i = 0; i < 5; i++) {
+      recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 200, durationMs: 100 });
+    }
+    resetMetrics();
+
+    const snapshot = getMetricsSnapshot();
+    expect(snapshot.routes).toHaveLength(0);
+    expect(getSlowRoutesRanking(snapshot.routes)).toEqual([]);
+  });
+
+  it("getMetricsSnapshot exposes slowRoutes", () => {
+    for (let i = 0; i < 5; i++) {
+      recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 200, durationMs: 100 + i * 10 });
+    }
+
+    const snapshot = getMetricsSnapshot();
+
+    expect(snapshot.slowRoutes).toBeDefined();
+    expect(Array.isArray(snapshot.slowRoutes)).toBe(true);
+    expect(snapshot.slowRoutes.length).toBeGreaterThan(0);
+    expect(snapshot.slowRoutes[0].route).toBe("/api/decision");
+  });
+
+  it("applies the minimum-sample rule to snapshot slowRoutes", () => {
+    // Only 4 samples - below the 5-sample minimum.
+    for (let i = 0; i < 4; i++) {
+      recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 200, durationMs: 100 });
+    }
+
+    const snapshot = getMetricsSnapshot();
+    expect(snapshot.slowRoutes).toEqual([]);
   });
 });

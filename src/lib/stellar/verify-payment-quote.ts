@@ -1,4 +1,9 @@
 import { createHash } from "node:crypto";
+import {
+  Transaction,
+  FeeBumpTransaction,
+  TransactionBuilder,
+} from "@stellar/stellar-sdk";
 
 import { validateRequestTimestamp } from "@/lib/stellar/request-timestamp-skew";
 import {
@@ -13,13 +18,17 @@ import type {
   StellarAssetId,
   StellarNetworkId,
 } from "@/lib/types/domain";
+import type { Memo } from "@stellar/stellar-sdk";
+import { MemoText } from "@stellar/stellar-sdk";
+import { getStellarNetworkPassphrase } from "@/lib/stellar/network-config";
 
 export type PaymentQuoteField =
   | "destination"
   | "amountXLM"
   | "asset"
   | "memo"
-  | "network";
+  | "network"
+  | "requestTimestampMs";
 
 export type PaymentBuildParams = {
   destination: string;
@@ -27,6 +36,7 @@ export type PaymentBuildParams = {
   asset: StellarAssetId;
   memo?: string;
   network: StellarNetworkId;
+  requestTimestampMs?: number;
 };
 
 export type VerifyPaymentQuoteResult =
@@ -106,6 +116,10 @@ export function getQuoteTtlMs(): number {
     return DEFAULT_QUOTE_TTL_SECONDS;
   }
   return Math.floor(parsed);
+}
+
+export function getQuoteTtlSeconds(): number {
+  return getQuoteTtlMs();
 }
 
 /**
@@ -307,15 +321,10 @@ export function verifyPaymentAgainstQuote(
     }
   }
 
-  const expiresAtMs = Date.parse(getQuoteExpiresAt(auditEntry));
-  if (!Number.isFinite(expiresAtMs) || nowMs >= expiresAtMs) {
-    return {
-      ok: false,
-      status: 403,
-      error: "Payment quote has expired. Please re-evaluate the action.",
-    };
+  const gate = assertQuoteFreshAndPresent(auditEntry);
+  if (!gate.ok) {
+    return gate;
   }
-
   const { quote } = gate;
 
   const normalizedRequest = {
@@ -384,13 +393,7 @@ export function verifyPaymentAgainstQuote(
 }
 
 /** Fields a signed-transaction verification can point at on failure. */
-export type SignedPaymentField =
-  | "amountStroops"
-  | "asset"
-  | "destination"
-  | "memo"
-  | "operations"
-  | "signedXdr";
+export type SignedPaymentField = PaymentQuoteField | "operations" | "signedXdr";
 
 export type VerifySignedPaymentQuoteResult =
   | { ok: true; quote: PaymentQuote; amountStroops: bigint }

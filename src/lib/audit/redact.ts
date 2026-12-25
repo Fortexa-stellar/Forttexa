@@ -47,9 +47,40 @@ function redactObject(obj: unknown): unknown {
  * @param row The audit row to redact
  * @returns A new row with secrets redacted
  */
-export function redactSecrets<T extends { details: unknown }>(row: T): T {
+export function redactSecrets<T extends { details?: unknown }>(row: T): T {
   return {
     ...row,
     details: redactObject(row.details)
+  };
+}
+
+/**
+ * Redacts secret fields from audit entries grouped by user
+ */
+export function redactAuditExportEntriesByUser(
+  entriesByUser: Record<string, unknown[]>,
+): Record<string, unknown[]> {
+  const result: Record<string, unknown[]> = {};
+  for (const [userId, entries] of Object.entries(entriesByUser)) {
+    result[userId] = entries.map((entry) => redactSecrets(entry as { details?: unknown }));
+  }
+  return result;
+}
+
+/**
+ * Redacts secret fields from an audit export payload
+ */
+export function redactAuditExportPayload(payload: {
+  entriesByUser?: Record<string, unknown[]>;
+  entries?: unknown[];
+}): {
+  entriesByUser?: Record<string, unknown[]>;
+  entries?: unknown[];
+} {
+  return {
+    entries: payload.entries?.map((entry) => redactSecrets(entry as { details?: unknown })),
+    entriesByUser: payload.entriesByUser
+      ? redactAuditExportEntriesByUser(payload.entriesByUser)
+      : undefined,
   };
 }

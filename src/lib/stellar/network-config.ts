@@ -68,6 +68,13 @@ export type StellarNetworkConfig =
       error: string;
     };
 
+/**
+ * Alias for resolveStellarNetworkConfig, kept for backward compatibility.
+ */
+export function getNetworkConfig(): StellarNetworkConfig {
+  return resolveStellarNetworkConfig();
+}
+
 export function resolveStellarNetworkConfig(): StellarNetworkConfig {
   const configuredHorizon = process.env.STELLAR_HORIZON_URL;
   if (configuredHorizon && hasEmbeddedCredentials(configuredHorizon)) {

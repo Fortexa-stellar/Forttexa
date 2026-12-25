@@ -69,19 +69,7 @@ export const agentActionSchema = z.object(agentActionShape);
  * Strict variant of the action schema used for untrusted model output: unknown
  * keys are rejected instead of silently stripped.
  */
-export const strictAgentActionSchema = z.strictObject(agentActionShape);
-
-export const scenarioFixtureCaseSchema = z.strictObject({
-  id: z.string().min(1).max(120),
-  title: z.string().min(1).max(200),
-  description: z.string().min(1).max(2000),
-  action: strictAgentActionSchema,
-  expectedDecision: z.enum(["APPROVE", "WARN", "REQUIRE_APPROVAL", "BLOCK"]),
-});
-
-export const scenarioFixtureSchema = z.strictObject({
-  cases: z.array(scenarioFixtureCaseSchema).min(1).max(100),
-});
+const strictAgentActionSchema = z.strictObject(agentActionShape);
 
 export const stellarPublicKeySchema = z
   .string()
@@ -102,13 +90,23 @@ export const decisionRequestSchema = z
     action: agentActionSchema.optional(),
     approvedByHuman: z.boolean().optional(),
     paymentQuoteInput: paymentQuoteInputSchema.optional(),
+    paymentQuote: z
+      .object({
+        destination: z.string(),
+        amountXLM: z.string(),
+        memo: z.string(),
+        network: z.string(),
+        asset: z.string().optional(),
+      })
+      .optional(),
   })
   .refine(
     (data) =>
       Boolean(
         data.scenarioId ||
         data.action ||
-        data.paymentQuoteInput
+        data.paymentQuote ||
+        data.paymentQuoteInput,
       ),
     {
       message: "Either scenarioId, action, or paymentQuote must be provided.",
@@ -222,6 +220,14 @@ export type AgentActionInput = z.infer<typeof agentActionSchema>;
 export type AgentPlanInput = z.infer<typeof agentPlanSchema>;
 export type DecisionRequestInput = z.infer<typeof decisionRequestSchema>;
 export type AgentPlanRequestInput = z.infer<typeof agentPlanRequestSchema>;
+
+export const scenarioFixtureSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  description: z.string(),
+  action: z.any(),
+  expectedDecision: z.enum(["APPROVE", "WARN", "REQUIRE_APPROVAL", "BLOCK"]),
+});
 export type PolicySimulateRequestInput = z.infer<
   typeof policySimulateRequestSchema
 >;

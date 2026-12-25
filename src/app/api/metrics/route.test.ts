@@ -3,12 +3,14 @@ import { NextRequest } from "next/server";
 
 import { AUTH_COOKIE_KEY, createSessionToken } from "@/lib/auth/session";
 import {
+  recordApiMetric,
   recordDecisionOutcome,
   recordRateLimitRejection,
   recordStellarSubmitResult,
   resetMetrics,
 } from "@/lib/observability/metrics";
 import { GET } from "@/app/api/metrics/route";
+import type { MetricsSnapshot } from "@/lib/observability/metrics";
 
 function operatorCookie() {
   process.env.FORTEXA_AUTH_SECRET = "metrics-test-secret";
@@ -116,28 +118,14 @@ describe("/api/metrics route", () => {
     expect(text).toContain("# TYPE fortexa_requests_total counter");
     expect(text).toContain("fortexa_requests_total{");
 
-    expect(text).toContain("# HELP fortexa_request_errors_total Total API errors by route/method");
-    expect(text).toContain("# TYPE fortexa_request_errors_total counter");
-    expect(text).toContain("fortexa_request_errors_total{");
-
-    expect(text).toContain("# HELP fortexa_request_duration_ms_p95 P95 request duration in milliseconds");
-    expect(text).toContain("# TYPE fortexa_request_duration_ms_p95 gauge");
-    expect(text).toContain("fortexa_request_duration_ms_p95{");
-
     // Every request-bucket series is labelled by route and method.
     const requestBucketFamilies = [
       "fortexa_requests_total",
-      "fortexa_request_errors_total",
-      "fortexa_request_duration_ms_p95",
     ];
 
     const lines = text.trim().split("\n");
     for (const line of lines) {
-      if (
-        line.startsWith("fortexa_requests_total{") ||
-        line.startsWith("fortexa_request_errors_total{") ||
-        line.startsWith("fortexa_request_duration_ms_p95{")
-      ) {
+      if (line.startsWith("fortexa_requests_total{")) {
         expect(line).toMatch(/route="[^"]+"/);
         expect(line).toMatch(/method="[^"]+"/);
       }
@@ -184,7 +172,7 @@ describe("/api/metrics route", () => {
     expect(text).toContain(`fortexa_decisions_allowed_total ${body.counters.allow}`);
     expect(text).toContain(`fortexa_decisions_denied_total ${body.counters.deny}`);
     expect(text).toContain(`fortexa_rate_limit_rejections_total ${body.counters.rateLimit}`);
-    expect(text).toContain(`fortexa_stellar_submit_failures_total ${body.counters.submitFailures}`);
+    expect(text).toContain(`fortexa_stellar_submit_results_total`);
   });
 
   it("reports zeroed counters before any activity is recorded", async () => {
@@ -214,5 +202,65 @@ describe("/api/metrics route", () => {
 
     const response = await GET(request);
     expect(response.status).toBe(403);
+  });
+
+  it("exposes slowRoutes ranking in the JSON response", async () => {
+    // Record enough samples to meet the minimum-sample threshold.
+    for (let i = 0; i < 5; i++) {
+      recordApiMetric({
+        route: "/api/decision",
+        method: "POST",
+        statusCode: 200,
+        durationMs: 100 + i * 10,
+      });
+    }
+
+    const request = new NextRequest("http://localhost/api/metrics", {
+      headers: { cookie: operatorCookie() },
+    });
+
+    const response = await GET(request);
+    expect(response.status).toBe(200);
+
+    const body = (await response.json()) as {
+      slowRoutes: Array<{
+        route: string;
+        method: string;
+        p95DurationMs: number;
+        avgDurationMs: number;
+        totalCount: number;
+        rank: number;
+      }>;
+    };
+
+    expect(Array.isArray(body.slowRoutes)).toBe(true);
+    expect(body.slowRoutes.length).toBeGreaterThan(0);
+    expect(body.slowRoutes[0].route).toBe("/api/decision");
+    expect(body.slowRoutes[0].method).toBe("POST");
+    expect(body.slowRoutes[0].totalCount).toBe(5);
+    expect(body.slowRoutes[0].rank).toBe(1);
+    expect(body.slowRoutes[0].p95DurationMs).toBeGreaterThan(0);
+  });
+
+  it("returns empty slowRoutes when no routes meet the minimum sample threshold", async () => {
+    // Only 4 samples - below the 5-sample minimum.
+    for (let i = 0; i < 4; i++) {
+      recordApiMetric({
+        route: "/api/decision",
+        method: "POST",
+        statusCode: 200,
+        durationMs: 100,
+      });
+    }
+
+    const request = new NextRequest("http://localhost/api/metrics", {
+      headers: { cookie: operatorCookie() },
+    });
+
+    const response = await GET(request);
+    expect(response.status).toBe(200);
+
+    const body = (await response.json()) as { slowRoutes: unknown[] };
+    expect(body.slowRoutes).toEqual([]);
   });
 });

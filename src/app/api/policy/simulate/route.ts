@@ -75,7 +75,7 @@ export async function POST(request: NextRequest) {
     const { policy: proposedPolicy, includeAudit, auditSampleSize } = parsed.data;
 
     // Read-only snapshots. Nothing below mutates policy or usage state.
-    const { policy: currentPolicy } = await getPolicyConfig();
+    const { policy: currentPolicy, version: currentPolicyVersion } = await getPolicyConfig();
     const usage = await getDailyUsage(userId);
 
     const cases = scenarioCases();
@@ -112,6 +112,7 @@ export async function POST(request: NextRequest) {
         auditSampled,
         usage,
         userId,
+        policyVersion: currentPolicyVersion,
       },
       headers: rateLimitHeaders(rate),
     });

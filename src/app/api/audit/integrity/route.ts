@@ -108,7 +108,7 @@ export async function GET(request: NextRequest) {
           valid: false,
           checkedEntries: result.checkedCount,
           legacyEntries: result.legacyCount,
-          firstBrokenEntryId: result.entryId ?? null,
+          firstBrokenEntryId: (result.entryId ?? "") as string,
           reason: result.reason,
           scope: "mine",
           userId: auth.session.userId,

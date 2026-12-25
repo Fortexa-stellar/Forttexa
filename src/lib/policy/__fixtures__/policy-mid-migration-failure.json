@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "allowedDomains": ["example.com"],
+  "blockedDomains": ["evil.com"],
+  "allowedTools": ["research-pro"],
+  "blockedTools": ["shadow-shell"],
+  "perTxCapXLM": -100,
+  "dailyCapXLM": 500,
+  "maxToolCallsPerDay": 10,
+  "riskThreshold": 75,
+  "allowedHours": { "start": 6, "end": 23 }
+}

@@ -41,7 +41,7 @@ function chainErrorResponse(
   });
 }
 
-function chainFailureDetails(result: Extract<ChainVerificationResult, { valid: false }>) {
+function chainFailureDetails(result: ChainVerificationResult) {
   return {
     entryId: result.entryId ?? null,
     index: result.index ?? null,
@@ -167,7 +167,7 @@ export async function GET(request: NextRequest) {
       }
 
       logInfo("Audit export success (all/csv)", { ...context, userId: auth.session.userId });
-      return new NextResponse(toCsv(redactAuditExportPayload(rows)), {
+      return new NextResponse(toCsv(redactAuditExportPayload(rows) as any), {
         status: 200,
         headers: {
           "Content-Type": "text/csv; charset=utf-8",

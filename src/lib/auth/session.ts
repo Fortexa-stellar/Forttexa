@@ -10,6 +10,7 @@ export type AuthSession = {
   userId: string;
   email: string;
   role: AuthRole;
+  roles?: AuthRole[];
   /**
    * Session id. Minted once at login and carried forward by refresh, so every
    * token generation of one login shares it. Logout revokes by this id.

@@ -4,6 +4,52 @@ import type { AuditEntry } from "@/lib/types/domain";
 
 export const GENESIS_HASH = "0".repeat(64);
 
+export const DEFAULT_MAX_CHAIN_ROWS = 1000;
+
+export class AuditChainError extends Error {
+  public readonly code: string;
+  public readonly context: Record<string, unknown>;
+  public readonly details: Record<string, unknown>;
+
+  constructor(code: string, message: string, context?: Record<string, unknown>) {
+    super(message);
+    this.name = "AuditChainError";
+    this.code = code;
+    this.context = context ?? {};
+    this.details = context ?? {};
+  }
+}
+
+export type ChainBoundaries = {
+  first: string;
+  last: string;
+};
+
+export type ChainVerificationResult = {
+  valid: boolean;
+  checkedCount: number;
+  legacyCount: number;
+  firstBrokenEntryId: string | null;
+  entryId: string | null;
+  index: number | null;
+  reason: string | null;
+};
+
+export type VerifiedChain = {
+  result: ChainVerificationResult;
+  boundaries: ChainBoundaries;
+};
+
+export function getChainBoundaries(entries: AuditEntry[]): ChainBoundaries {
+  if (entries.length === 0) {
+    return { first: "", last: "" };
+  }
+  return {
+    first: entries[0].entryHash ?? "",
+    last: entries[entries.length - 1].entryHash ?? "",
+  };
+}
+
 function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map(canonicalize);
@@ -44,21 +90,39 @@ export function computeEntryHash(
 /**
  * Verifies the integrity of a hash chain for a sequence of audit rows.
  * @param rows Array of audit rows to verify
- * @returns true if the hash chain is valid, false otherwise
+ * @returns verification result
  */
-export function verifyHashChain(rows: Array<{ hash: string; previousHash: string }>): boolean {
-  if (rows.length === 0) return true;
+export function verifyHashChain(rows: Array<{ hash: string; previousHash: string }>): ChainVerificationResult {
+  if (rows.length === 0) {
+    return { valid: true, checkedCount: 0, legacyCount: 0, firstBrokenEntryId: null, entryId: null, index: null, reason: null };
+  }
 
   for (let i = 1; i < rows.length; i++) {
     const current = rows[i];
     const previous = rows[i - 1];
 
     if (current.previousHash !== previous.hash) {
-      return false;
+      return {
+        valid: false,
+        checkedCount: i,
+        legacyCount: 0,
+        firstBrokenEntryId: current.hash ?? null,
+        entryId: current.hash ?? null,
+        index: i,
+        reason: "Hash chain broken",
+      };
     }
   }
 
-  return true;
+  return {
+    valid: true,
+    checkedCount: rows.length,
+    legacyCount: 0,
+    firstBrokenEntryId: null,
+    entryId: null,
+    index: null,
+    reason: null,
+  };
 }
 
 /**
@@ -86,5 +150,12 @@ export function verifyAuditChain(
     );
   }
 
-  return -1;
+  const result = verifyHashChain(
+    entries.map((e) => ({ hash: e.entryHash ?? "", previousHash: e.previousHash ?? "" })),
+  );
+
+  return {
+    result,
+    boundaries: options.boundaries ?? { first: "", last: "" },
+  };
 }

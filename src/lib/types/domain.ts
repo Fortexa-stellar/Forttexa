@@ -128,6 +128,8 @@ export interface PaymentQuote {
   memo: string;
   network: StellarNetworkId;
   receiptHash?: string;
+  /** ISO timestamp when the quote expires. */
+  expiresAt?: string;
 }
 
 export interface AuditEntry {

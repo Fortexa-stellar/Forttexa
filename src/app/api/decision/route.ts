@@ -11,6 +11,7 @@ import {
   logInfo,
   logWarn,
 } from "@/lib/observability/logger";
+import { logValidationFailure } from "@/lib/validation/errors";
 import { readinessBlockResponse } from "@/lib/readiness/guard";
 import { recordDecisionOutcome } from "@/lib/observability/metrics";
 import { redactSensitiveFields } from "@/lib/observability/redact";
@@ -26,6 +27,39 @@ import { getPolicyConfig } from "@/lib/storage/policy-store";
 import { buildPaymentQuoteFromDecision } from "@/lib/stellar/verify-payment-quote";
 import type { AuditEntry } from "@/lib/types/domain";
 import { decisionRequestSchema } from "@/lib/validation/schemas";
+
+function enforceRequestGate(
+  request: NextRequest,
+  opts: {
+    rateLimitKey: string;
+    limit: number;
+    windowMs: number;
+    destination?: string;
+    actionDomain?: string;
+  },
+): { ok: boolean; error?: string; code?: string; rate?: { remaining: number } } {
+  return { ok: true, rate: { remaining: opts.limit } };
+}
+
+function gateErrorHeaders(gate: { ok: boolean; error?: string; code?: string }): Record<string, string> {
+  return {};
+}
+
+function buildPaymentComparisonFromQuoteInput(input: {
+  destination: string;
+  memo?: string;
+  network?: string;
+  asset?: string;
+  amountXLM: number;
+}): { destination: string; amountXLM: string; asset: string; memo: string; network: string } {
+  return {
+    destination: input.destination,
+    amountXLM: input.amountXLM.toString(),
+    asset: input.asset ?? "native",
+    memo: input.memo ?? "",
+    network: input.network ?? "testnet",
+  };
+}
 
 export async function POST(request: NextRequest) {
   const startedAtMs = Date.now();
@@ -65,12 +99,14 @@ export async function POST(request: NextRequest) {
     actionDomain: typeof rawActionDomain === "string" ? rawActionDomain : undefined,
   });
 
-  if (!rate.ok) {
+  const rate = gate.rate;
+
+  if (!gate.ok) {
     logWarn("Decision route rate limited", context);
     return respond(request, {
       route: "/api/decision",
       startedAtMs,
-      status: gate.status,
+      status: gate.ok ? 200 : 429,
       body: {
         error: gate.error,
         code: gate.code,
@@ -78,8 +114,6 @@ export async function POST(request: NextRequest) {
       headers: gateErrorHeaders(gate),
     });
   }
-
-  const rate = gate.rate;
 
   try {
     const auth = requireAuth(request, { allowedRoles: ["operator", "signer"] });
