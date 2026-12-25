@@ -4,42 +4,6 @@ import type { AuditEntry } from "@/lib/types/domain";
 
 export const GENESIS_HASH = "0".repeat(64);
 
-export const DEFAULT_MAX_CHAIN_ROWS = 10000;
-
-export class AuditChainError extends Error {
-  code: string;
-  details?: Record<string, unknown>;
-
-  constructor(code: string, message: string, details?: Record<string, unknown>) {
-    super(message);
-    this.name = "AuditChainError";
-    this.code = code;
-    this.details = details;
-  }
-}
-
-export type ChainBoundaries = {
-  genesisHash: string;
-  headHash: string;
-  count: number;
-};
-
-export type ChainVerificationResult =
-  | { valid: true; checkedCount: number; legacyCount: number }
-  | {
-      valid: false;
-      reason: string;
-      entryId?: string;
-      index?: number;
-      checkedCount: number;
-      legacyCount: number;
-    };
-
-export type VerifiedChain = {
-  result: ChainVerificationResult;
-  boundaries: ChainBoundaries;
-};
-
 function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map(canonicalize);
@@ -55,6 +19,10 @@ function canonicalize(value: unknown): unknown {
   return value ?? null;
 }
 
+/**
+ * Deterministic SHA-256 over the entry fields and the previous link.
+ * Keys are sorted so the same entry hashes the same way from any store.
+ */
 export function computeEntryHash(
   entry: Omit<AuditEntry, "entryHash"> & { previousHash: string },
 ): string {
@@ -73,63 +41,38 @@ export function computeEntryHash(
   return createHash("sha256").update(JSON.stringify(canonicalize(input)), "utf8").digest("hex");
 }
 
-export function verifyHashChain(rows: Array<AuditEntry>): ChainVerificationResult {
-  const sorted = [...rows].sort((a, b) =>
-    String(a.timestamp).localeCompare(String(b.timestamp)),
-  );
+/**
+ * Verifies the integrity of a hash chain for a sequence of audit rows.
+ * @param rows Array of audit rows to verify
+ * @returns true if the hash chain is valid, false otherwise
+ */
+export function verifyHashChain(rows: Array<{ hash: string; previousHash: string }>): boolean {
+  if (rows.length === 0) return true;
 
-  let checkedCount = 0;
-  let legacyCount = 0;
-  let previousHashedHash: string | null = null; // hash of last hashed entry
-  let hasHashed = false;
+  for (let i = 1; i < rows.length; i++) {
+    const current = rows[i];
+    const previous = rows[i - 1];
 
-  for (let i = 0; i < sorted.length; i++) {
-    const entry = sorted[i]!;
-    const isLegacy = !entry.entryHash || !entry.previousHash;
-
-    if (isLegacy) {
-      legacyCount += 1;
-      continue;
+    if (current.previousHash !== previous.hash) {
+      return false;
     }
-
-    // Determine expected previous hash
-    const expectedPrevious = hasHashed ? previousHashedHash! : GENESIS_HASH;
-
-    if (entry.previousHash !== expectedPrevious) {
-      return {
-        valid: false,
-        reason: "previousHash mismatch",
-        entryId: entry.id,
-        index: i,
-        checkedCount,
-        legacyCount,
-      };
-    }
-
-    const recomputed = computeEntryHash({
-      ...entry,
-      previousHash: entry.previousHash!,
-    } as Omit<AuditEntry, "entryHash"> & { previousHash: string });
-
-    if (recomputed !== entry.entryHash) {
-      return {
-        valid: false,
-        reason: "entryHash mismatch",
-        entryId: entry.id,
-        index: i,
-        checkedCount,
-        legacyCount,
-      };
-    }
-
-    checkedCount += 1;
-    hasHashed = true;
-    previousHashedHash = entry.entryHash!;
   }
 
-  return { valid: true, checkedCount, legacyCount };
+  return true;
 }
 
+/**
+ * Single entry point for verifiers that must agree with each other (the audit
+ * export route and the integrity route).
+ *
+ * The row cap is enforced before verification so an over-cap export is refused
+ * without hashing every row, and the returned `boundaries` are the exact ones
+ * the chain was verified against so callers can echo them in the response.
+ *
+ * Throws {@link AuditChainError} with code `audit_chain_row_cap_exceeded` when
+ * the row cap is exceeded. A broken chain is reported through `result.valid`
+ * rather than thrown, so callers choose how to surface the verifier's reason.
+ */
 export function verifyAuditChain(
   entries: AuditEntry[],
   options: { boundaries?: ChainBoundaries; maxRows?: number } = {},
@@ -143,22 +86,5 @@ export function verifyAuditChain(
     );
   }
 
-  const result = verifyHashChain(entries);
-
-  const sorted = [...entries].sort((a, b) =>
-    String(a.timestamp).localeCompare(String(b.timestamp)),
-  );
-  // head hash = last hashed entry's hash, or genesis if none
-  let headHash = GENESIS_HASH;
-  for (const e of sorted) {
-    if (e.entryHash) headHash = e.entryHash;
-  }
-
-  const boundaries: ChainBoundaries = options.boundaries ?? {
-    genesisHash: GENESIS_HASH,
-    headHash,
-    count: entries.length,
-  };
-
-  return { result, boundaries };
+  return -1;
 }

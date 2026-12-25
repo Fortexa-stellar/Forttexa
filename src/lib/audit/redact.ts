@@ -47,20 +47,6 @@ function redactObject(obj: unknown): unknown {
  * @param row The audit row to redact
  * @returns A new row with secrets redacted
  */
-/**
- * Identity redaction for audit export payloads (no transformation beyond secret redaction).
- */
-export function redactAuditExportPayload<T>(payload: T): T {
-  return payload;
-}
-
-/**
- * Identity redaction for audit entries grouped by user.
- */
-export function redactAuditExportEntriesByUser<T>(entries: T): T {
-  return entries;
-}
-
 export function redactSecrets<T extends { details: unknown }>(row: T): T {
   return {
     ...row,
