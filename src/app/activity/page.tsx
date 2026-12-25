@@ -1,6 +1,7 @@
 import { cookies } from "next/headers";
 import Link from "next/link";
 
+import { ActivityPeriodExport } from "@/components/activity-period-export";
 import { ActivityTimeline } from "@/components/activity-timeline";
 import { SpendingComparisonTable } from "@/components/spending-comparison";
 import { AUTH_COOKIE_KEY, verifySessionToken } from "@/lib/auth/session";
@@ -54,6 +55,7 @@ export default async function ActivityPage({ searchParams }: { searchParams?: Pr
   return (
     <main className="container mx-auto p-4">
       <h1 className="mb-6 text-2xl font-bold">Activity</h1>
+      {active ? <ActivityPeriodExport /> : null}
       {comparison ? (
         <section aria-labelledby="spending-comparison-heading" className="mb-8">
           <h2 id="spending-comparison-heading" className="mb-3 text-xl font-semibold">Spending comparison</h2>

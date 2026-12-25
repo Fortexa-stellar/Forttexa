@@ -68,7 +68,10 @@ type IntegrityResponse = {
   timestamp: string;
 };
 
-type MetricsResponse = Omit<MetricsSnapshot, "timestamp"> & { timestamp?: string | null };
+type MetricsResponse = Omit<MetricsSnapshot, "timestamp" | "storage"> & {
+  timestamp?: string | null;
+  storage?: MetricsSnapshot["storage"];
+};
 
 type AuditCountResponse = {
   count: number;
@@ -101,6 +104,10 @@ function readCounters(snapshot: MetricsResponse | null): OpsCounters {
 
 function formatPct(value: number) {
   return `${(value * 100).toFixed(2)}%`;
+}
+
+function formatDuration(value: number | null) {
+  return value === null ? "—" : `${value.toFixed(1)} ms`;
 }
 
 function formatShortTime(iso: string) {
@@ -709,6 +716,42 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
             ) : (
               <p>Set FORTEXA_BLOCKLIST_URL to enable threat-intel feed.</p>
             )}
+          </CardContent>
+        </Card>
+      </section>
+
+      <section aria-label="Persistence latency" data-testid="ops-storage-metrics">
+        <Card>
+          <CardHeader>
+            <CardTitle>Persistence latency</CardTitle>
+            <CardDescription>Bounded audit and policy read/write samples for this process</CardDescription>
+          </CardHeader>
+          <CardContent className="grid gap-4 md:grid-cols-2">
+            {(metrics?.storage?.stores ?? []).map(({ store, operations }) => (
+              <div key={store} className="rounded-lg border border-[hsl(var(--border))] p-3">
+                <h3 className="font-medium capitalize">{store} store</h3>
+                {(["read", "write"] as const).map((operation) => {
+                  const sample = operations[operation];
+                  const buckets = sample.latencyBuckets
+                    .filter((bucket) => bucket.count > 0)
+                    .map((bucket) => `${bucket.label}: ${bucket.count}`)
+                    .join(" · ");
+
+                  return (
+                    <div key={operation} className="mt-3 border-t border-[hsl(var(--border))] pt-3 text-sm">
+                      <p className="font-medium capitalize">{operation}</p>
+                      <p className="text-[hsl(var(--muted-foreground))]">
+                        Range: {formatDuration(sample.minDurationMs)} – {formatDuration(sample.maxDurationMs)}
+                        {" · "}samples: {sample.sampleCount} · failures: {sample.failureCount}
+                      </p>
+                      <p className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
+                        {buckets || "No latency samples yet."}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
           </CardContent>
         </Card>
       </section>

@@ -68,6 +68,7 @@ describe("/activity page", () => {
 
     expect(markup).toContain("Activity");
     expect(markup).toContain("No audit entries yet");
+    expect(markup).not.toContain("Export activity period");
     expect(listAuditEntriesInWindow).not.toHaveBeenCalled();
     expect(getSpendingComparison).not.toHaveBeenCalled();
   });
@@ -94,6 +95,7 @@ describe("/activity page", () => {
       expect(markup).toContain(`Payout ${n}`);
       expect(markup).toContain(`Explanation ${n}`);
     }
+    expect(markup).toContain("Export activity period");
     expect(markup).not.toContain("No audit entries yet");
   });
 

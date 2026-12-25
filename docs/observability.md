@@ -80,6 +80,9 @@ Metric names and label keys are enforced by an allowlist at export time (`ALLOWE
 | `fortexa_decisions_denied_total` | counter | Rolled up: decisions that stopped the action (`REQUIRE_APPROVAL` + `BLOCK`) |
 | `fortexa_rate_limit_rejections_total` | counter | Requests the rate limiter rejected with HTTP 429 |
 | `fortexa_stellar_submit_failures_total` | counter | Rolled up: submissions that did not settle on-chain (everything except `success` and `idempotency_replay`) |
+| `fortexa_storage_operations_total` | counter | Audit and policy storage reads/writes by fixed store and operation |
+| `fortexa_storage_operation_failures_total` | counter | Failed audit and policy storage operations |
+| `fortexa_storage_operation_duration_ms_bucket` | histogram | Bounded latency buckets for audit and policy reads/writes |
 
 The four rolled-up counters are the same numbers the ops dashboard renders. They are
 derived from in-process counters only (never from a scan of the audit table) and are
@@ -132,6 +135,19 @@ that loads the Ops tab calls `getMetricsSnapshot()` and passes the result to
 `src/components/ops-dashboard.tsx`, so the screen and this body cannot drift.
 
 ---
+
+Storage metrics use only the fixed `store` labels (`audit`, `policy`) and
+`operation` labels (`read`, `write`). Latency buckets are process-local counters
+with boundaries at 1, 5, 10, 50, 100, 500, and 1,000 ms; the final bucket is
+`+Inf`. No user, action, policy, or request data is attached to these metrics.
+
+Example:
+
+```
+fortexa_storage_operations_total{store="audit",operation="read"} 42
+fortexa_storage_operation_failures_total{store="audit",operation="read"} 1
+fortexa_storage_operation_duration_ms_bucket{store="audit",operation="read",le="10"} 37
+```
 
 ## Prometheus scrape config
 
@@ -321,6 +337,7 @@ Panels:
 For operators who don't want to wire up Prometheus, the `/ops` page renders the same snapshot:
 
 - Allowed / denied / rate-limited / submit-failure counters, read straight off the metrics snapshot
+- Per-store audit and policy read/write latency ranges, sample counts, failures, and fixed latency buckets
 - Service health (from `/api/health`)
 - Total requests / error rate / signed tx count
 - Top routes and rolling trend

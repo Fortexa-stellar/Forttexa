@@ -8,6 +8,11 @@ const freighter = vi.hoisted(() => ({
   getNetwork: vi.fn(),
   signTransaction: vi.fn(),
 }));
+const authSession = vi.hoisted(() => ({
+  wallet: null as string | null,
+  email: null as string | null,
+  loading: false,
+}));
 
 vi.mock("@stellar/freighter-api", () => freighter);
 
@@ -57,12 +62,13 @@ vi.mock("@/components/decision-result-view", () => ({
 }));
 
 vi.mock("@/lib/auth/use-auth-session", () => ({
-  useAuthSession: () => ({ isOperator: true, loading: false }),
+  useAuthSession: () => ({ ...authSession, isOperator: true }),
 }));
 
 // Index-addressed hook storage, same approach as the other component tests.
 let hookIndex = 0;
 let refIndex = 0;
+let runEffects = false;
 const states: unknown[] = [];
 const setters: Array<(value: unknown) => void> = [];
 const refs: Array<{ current: unknown }> = [];
@@ -92,7 +98,9 @@ vi.mock("react", async () => {
       return refs[index];
     },
     useMemo: (factory: () => unknown) => factory(),
-    useEffect: () => {},
+    useEffect: (effect: () => void) => {
+      if (runEffects) effect();
+    },
   };
 });
 
@@ -160,6 +168,22 @@ function findClickable(node: unknown, label: string): Tree | undefined {
   return undefined;
 }
 
+function findRegion(node: unknown): Tree | undefined {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const hit = findRegion(child);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  if (node && typeof node === "object" && "props" in (node as Tree)) {
+    const tree = node as Tree;
+    if (tree.props?.role === "region") return tree;
+    return findRegion(tree.props?.children);
+  }
+  return undefined;
+}
+
 /** Put the console on the Execute step with a prepared, unsigned XDR. */
 function renderExecutableStep() {
   renderConsole();
@@ -182,6 +206,10 @@ function renderExecutableStep() {
 }
 
 beforeEach(() => {
+  authSession.wallet = null;
+  authSession.email = null;
+  authSession.loading = false;
+  runEffects = false;
   states.length = 0;
   setters.length = 0;
   refs.length = 0;
@@ -200,6 +228,53 @@ beforeEach(() => {
 });
 
 describe("DecisionConsole evaluation", () => {
+  it("renders an accessible, prompt-free comparison and clears it when the session wallet changes", () => {
+    authSession.wallet = "wallet-A";
+    renderConsole();
+    const revisionStateIndex = states.findIndex(
+      (value) => Boolean(value && typeof value === "object" && "identity" in value && "previous" in value),
+    );
+    expect(revisionStateIndex).toBeGreaterThanOrEqual(0);
+    states[1] = "ai";
+    states[revisionStateIndex] = {
+      identity: "operator:wallet-A",
+      previous: { outcome: "allowed", steps: [{ id: "private prompt", status: "allowed", decision: "APPROVE" }] },
+      current: { outcome: "allowed", steps: [{ id: "private prompt", status: "dropped", decision: "BLOCK" }] },
+    };
+
+    const tree = renderConsole();
+    expect(treeText(tree)).toContain("Plan revision comparison");
+    expect(treeText(tree)).toContain("Filter outcome changed");
+    expect(treeText(tree)).not.toContain("private prompt");
+    expect(findRegion(tree)?.props?.["aria-labelledby"]).toBe("plan-revision-comparison-title");
+    expect(findRegion(tree)?.props?.["aria-live"]).toBe("polite");
+
+    authSession.wallet = "wallet-B";
+    expect(treeText(renderConsole())).not.toContain("Plan revision comparison");
+  });
+
+  it("clears comparison data when the authentication session is rechecked", () => {
+    authSession.wallet = "wallet-A";
+    renderConsole();
+    states[1] = "ai";
+    const revisionStateIndex = states.findIndex(
+      (value) => Boolean(value && typeof value === "object" && "identity" in value && "previous" in value),
+    );
+    expect(revisionStateIndex).toBeGreaterThanOrEqual(0);
+    states[revisionStateIndex] = {
+      identity: "operator:wallet-A",
+      previous: { outcome: "allowed", steps: [{ id: "step", status: "allowed", decision: "APPROVE" }] },
+      current: { outcome: "allowed", steps: [{ id: "step", status: "allowed", decision: "WARN" }] },
+    };
+    expect(treeText(renderConsole())).toContain("Plan revision comparison");
+
+    runEffects = true;
+    authSession.loading = true;
+    expect(treeText(renderConsole())).not.toContain("Plan revision comparison");
+    authSession.loading = false;
+    expect(treeText(renderConsole())).not.toContain("Plan revision comparison");
+  });
+
   it.each([false, true])("blocks same-render duplicate requests and unlocks after ok=%s", async (ok) => {
     let resolveResponse!: (value: unknown) => void;
     const response = {

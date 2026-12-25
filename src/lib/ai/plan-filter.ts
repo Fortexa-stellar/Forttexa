@@ -76,6 +76,121 @@ export type PlanReviewSummary = {
   allowedPaymentTotalStroops: string;
 };
 
+export type PlanRevisionStep = {
+  id: string;
+  status: "allowed" | "dropped";
+  decision?: DecisionType;
+};
+
+export type PlanRevisionChange =
+  | "added"
+  | "removed"
+  | "reordered"
+  | "outcome-changed";
+
+export type PlanRevisionDiffRow = {
+  beforeIndex: number | null;
+  afterIndex: number | null;
+  beforeStatus?: PlanRevisionStep["status"];
+  afterStatus?: PlanRevisionStep["status"];
+  beforeDecision?: DecisionType;
+  afterDecision?: DecisionType;
+  changes: PlanRevisionChange[];
+};
+
+/**
+ * Compare in-memory revisions without carrying action contents or prompts into
+ * the diff. Repeated ids are paired by occurrence order for deterministic
+ * alignment; order is evaluated only among steps present in both revisions so
+ * additions and removals do not make every later step appear moved.
+ */
+export function comparePlanRevisions(
+  before: PlanRevisionStep[],
+  after: PlanRevisionStep[],
+): PlanRevisionDiffRow[] {
+  const beforeOccurrences = occurrenceKeys(before);
+  const afterOccurrences = occurrenceKeys(after);
+  const beforeByKey = new Map(beforeOccurrences.map((key, index) => [key, index]));
+  const afterByKey = new Map(afterOccurrences.map((key, index) => [key, index]));
+  const common = beforeOccurrences
+    .map((key, beforeIndex) => {
+      const afterIndex = afterByKey.get(key);
+      return afterIndex === undefined ? null : { key, beforeIndex, afterIndex };
+    })
+    .filter((pair): pair is NonNullable<typeof pair> => pair !== null);
+  const beforeRanks = new Map(common.map((pair, rank) => [pair.key, rank]));
+  const afterRanks = new Map(
+    [...common]
+      .sort((left, right) => left.afterIndex - right.afterIndex)
+      .map((pair, rank) => [pair.key, rank]),
+  );
+
+  const rows: PlanRevisionDiffRow[] = [];
+
+  before.forEach((step, beforeIndex) => {
+    const key = beforeOccurrences[beforeIndex];
+    const afterIndex = afterByKey.get(key);
+    if (afterIndex === undefined) {
+      rows.push({
+        beforeIndex: beforeIndex + 1,
+        afterIndex: null,
+        beforeStatus: step.status,
+        beforeDecision: step.decision,
+        changes: ["removed"],
+      });
+      return;
+    }
+
+    const next = after[afterIndex];
+    const changes: PlanRevisionChange[] = [];
+    if (beforeRanks.get(key) !== afterRanks.get(key)) {
+      changes.push("reordered");
+    }
+    if (
+      step.status !== next.status ||
+      (step.decision !== undefined && next.decision !== undefined && step.decision !== next.decision)
+    ) {
+      changes.push("outcome-changed");
+    }
+    rows.push({
+      beforeIndex: beforeIndex + 1,
+      afterIndex: afterIndex + 1,
+      beforeStatus: step.status,
+      afterStatus: next.status,
+      beforeDecision: step.decision,
+      afterDecision: next.decision,
+      changes,
+    });
+  });
+
+  after.forEach((step, afterIndex) => {
+    if (!beforeByKey.has(afterOccurrences[afterIndex])) {
+      rows.push({
+        beforeIndex: null,
+        afterIndex: afterIndex + 1,
+        afterStatus: step.status,
+        afterDecision: step.decision,
+        changes: ["added"],
+      });
+    }
+  });
+
+  return rows.sort((left, right) => {
+    const leftIndex = left.afterIndex ?? Number.POSITIVE_INFINITY;
+    const rightIndex = right.afterIndex ?? Number.POSITIVE_INFINITY;
+    return leftIndex - rightIndex || (left.beforeIndex ?? 0) - (right.beforeIndex ?? 0);
+  });
+}
+
+function occurrenceKeys(steps: PlanRevisionStep[]): string[] {
+  const seen = new Map<string, number>();
+  return steps.map(({ id }) => {
+    const occurrence = seen.get(id) ?? 0;
+    seen.set(id, occurrence + 1);
+    return JSON.stringify([id, occurrence]);
+  });
+}
+
 /**
  * Run every plan item through the live decision engine.
  *

@@ -185,6 +185,41 @@ Rollback conflicts across two candidate revisions can be compared read-only from
 
 ### 6.1b Batch Preflight (Console)
 
+### 6.1b In-Memory Agent Plan Comparison
+
+The AI planner keeps the latest two revisions in the decision console only; revisions are not persisted. The comparison aligns steps by their stable `id` (repeated ids pair by occurrence order), then reports additions, removals, relative order changes, and changed filter outcomes. It returns positions and outcomes only—not step contents, prompts, or prompt context. The console clears this comparison when the active wallet/user identity changes or authentication starts a session recheck.
+
+Example:
+
+```ts
+import { comparePlanRevisions } from "@/lib/ai/plan-filter";
+
+const diff = comparePlanRevisions(
+  [
+    { id: "lookup", status: "allowed", decision: "APPROVE" },
+    { id: "pay", status: "allowed", decision: "APPROVE" },
+  ],
+  [
+    { id: "pay", status: "dropped", decision: "BLOCK" },
+    { id: "lookup", status: "allowed", decision: "APPROVE" },
+  ],
+);
+console.log(diff.map(({ beforeIndex, afterIndex, changes }) => ({ beforeIndex, afterIndex, changes })));
+```
+
+Expected output:
+
+```json
+[
+  { "beforeIndex": 2, "afterIndex": 1, "changes": ["reordered", "outcome-changed"] },
+  { "beforeIndex": 1, "afterIndex": 2, "changes": ["reordered"] }
+]
+```
+
+Reproduce the example assertion and edge-case coverage with `npm test -- src/lib/ai/plan-filter.test.ts`.
+
+### 6.1c Batch Preflight (Console)
+
 The Console's **Batch preflight** card lets an operator paste or load a local JSON file of independently evaluated actions and see each decision *without executing anything*. It is also available as `POST /api/decision/preflight` (operator role, rate limited).
 
 - **Input:** a JSON array of actions, or `{ "actions": [...] }`, using the same action shape as `/api/decision`. At most **50 rows** and **48 KiB**; larger input is refused (`413`) before any row is evaluated.
@@ -219,7 +254,7 @@ Expected sanitized export:
 
 See `src/lib/decision/batch-preflight.ts` and `src/components/batch-preflight-panel.tsx`.
 
-### 6.1c Policy Draft Recovery
+### 6.1d Policy Draft Recovery
 
 Unsaved policy edits are recovered after navigation or reload from a versioned `sessionStorage` draft scoped to the signed-in account and baseline revision. The editor offers a validated diff with explicit Restore and Discard controls, lists stale drafts from older revisions separately, clears drafts on sign-out or successful save, and keeps editing available when storage is blocked. Restoring a draft recomputes the allow/block conflict diagnostics and never restores a draft from another account. See [docs/policy-draft-recovery.md](docs/policy-draft-recovery.md) for a reproducible example.
 
@@ -639,6 +674,32 @@ JSON `POST` routes that accept request bodies enforce a shared size limit before
 - `POST /api/policy/rollback` (`operator`)
 - `POST /api/policy/rollback/preview` (`operator`) — read-only rollback impact preview
 - `POST /api/policy/rollback/compare` (`operator`) — read-only comparison of rollback conflicts across two candidate revisions ([details](docs/POLICY_ROLLBACK_CONFLICTS.md))
+
+#### Selective policy import example
+
+In the Policy editor, choose **Import Policy**, select one or more rule groups (for
+example `allowedDomains`), and apply the previewed merge as a draft. Unselected
+groups are untouched. Example merge input:
+
+```ts
+mergePolicyImportSections(
+  { ...activePolicy, allowedDomains: ["api.example.com"] },
+  { ...activePolicy, allowedDomains: ["api.example.com", "data.example.com"] },
+  ["allowedDomains"],
+)
+```
+
+Expected result:
+
+```json
+{
+  "allowedDomains": ["api.example.com", "data.example.com"]
+}
+```
+
+The preview reports added (`data.example.com`), replaced, and untouched values.
+The import is blocked if the complete merged policy is invalid or if an identifier
+is simultaneously allowed and blocked.
 
 When a policy save returns a version conflict, the policy editor can compare the
 loaded baseline, local draft, and latest server policy. Non-overlapping field
