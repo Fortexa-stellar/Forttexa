@@ -7,6 +7,14 @@ import { ArrowRight, Loader2, ShieldAlert } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  EMPTY_READINESS_OBSERVATION,
+  readinessSampleFromHealthBody,
+  recordReadinessSample,
+  unavailableReadinessSample,
+  type ReadinessObservation,
+  type ReadinessSample,
+} from "@/lib/readiness/observations";
 
 export const READINESS_POLL_MS = 30_000;
 
@@ -43,20 +51,34 @@ export function readinessFromHealthBody(body: unknown): DashboardReadiness {
   };
 }
 
-async function fetchReadiness(): Promise<DashboardReadiness> {
+async function fetchReadiness(): Promise<{ readiness: DashboardReadiness; sample: ReadinessSample }> {
+  const now = Date.now();
   try {
     const response = await fetch("/api/health", { cache: "no-store" });
     if (!response.ok) {
-      return { status: "not_ready", failingChecks: ["health_unavailable"] };
+      return {
+        readiness: { status: "not_ready", failingChecks: ["health_unavailable"] },
+        sample: unavailableReadinessSample(now),
+      };
     }
-    return readinessFromHealthBody(await response.json());
+    const body = await response.json();
+    return {
+      readiness: readinessFromHealthBody(body),
+      sample: readinessSampleFromHealthBody(body, now),
+    };
   } catch {
-    return { status: "not_ready", failingChecks: ["health_unreachable"] };
+    return {
+      readiness: { status: "not_ready", failingChecks: ["health_unreachable"] },
+      sample: unavailableReadinessSample(now),
+    };
   }
 }
 
 export function DashboardActions() {
   const [readiness, setReadiness] = useState<DashboardReadiness>({ status: "checking" });
+  // Bounded in-memory observation history drives the newly-failed / recovered
+  // summary. The readiness gate itself still depends only on `readiness`.
+  const [observation, setObservation] = useState<ReadinessObservation>(EMPTY_READINESS_OBSERVATION);
   // Id of the newest readiness request. A response is applied only if no newer
   // request was started after it, so a slow, older "ready" can never re-show
   // actions that a newer "not ready" hid.
@@ -69,7 +91,8 @@ export function DashboardActions() {
     const next = await fetchReadiness();
 
     if (requestId === latestRequestRef.current) {
-      setReadiness(next);
+      setReadiness(next.readiness);
+      setObservation((previous) => recordReadinessSample(previous, next.sample));
     }
   }, []);
 
@@ -110,6 +133,17 @@ export function DashboardActions() {
               Failing checks: {readiness.failingChecks.join(", ")}
             </AlertDescription>
           </Alert>
+        ) : null}
+
+        {observation.transitions.newlyFailed.length > 0 || observation.transitions.recovered.length > 0 ? (
+          <div data-testid="readiness-transitions" className="space-y-1 text-xs text-[hsl(var(--muted-foreground))]">
+            {observation.transitions.newlyFailed.length > 0 ? (
+              <p>Newly failed: {observation.transitions.newlyFailed.join(", ")}</p>
+            ) : null}
+            {observation.transitions.recovered.length > 0 ? (
+              <p>Recovered: {observation.transitions.recovered.join(", ")}</p>
+            ) : null}
+          </div>
         ) : null}
 
         <div className="flex flex-wrap gap-2">

@@ -69,6 +69,14 @@ import {
   type PolicyDraftRecovery,
 } from "@/lib/policy/draft-recovery";
 import type { DecisionType, PolicyConfig } from "@/lib/types/domain";
+import {
+  applyMemoDestinationBatch,
+  canonicalizeMemoDestination,
+  describeMemoRuleExample,
+  isValidMemoDestination,
+  removeMemoDestination,
+  type MemoDestinationIssue,
+} from "@/lib/policy/memo-destinations";
 import { hasSensitiveField } from "@/lib/settings/save-safety";
 import {
   POLICY_CONFLICTS_TITLE_ID,
@@ -273,6 +281,13 @@ export function PolicyEditor({
   const [previewingRollback, setPreviewingRollback] = useState(false);
   const [validationGate, setValidationGate] = useState<PolicyValidationGate>(INITIAL_POLICY_VALIDATION_GATE);
   const [serverNetworkMatches, setServerNetworkMatches] = useState<boolean | null>(null);
+  // Memo-required destination editor state. The draft list survives validation,
+  // save and reload because it is part of buildDraftPolicy and is re-seeded
+  // whenever the server policy is loaded.
+  const [memoDestinationsText, setMemoDestinationsText] = useState("");
+  const [memoDestinations, setMemoDestinations] = useState<string[]>([]);
+  const [memoIssues, setMemoIssues] = useState<MemoDestinationIssue[]>([]);
+  const [selectedMemoDestination, setSelectedMemoDestination] = useState("");
   const [conflictComparison, setConflictComparison] = useState<RollbackConflictComparisonResult | null>(null);
   const [compareStatus, setCompareStatus] = useState<string | null>(null);
   const [comparingConflicts, setComparingConflicts] = useState(false);
@@ -356,9 +371,44 @@ export function PolicyEditor({
       blockedDomains: textToList(blockedDomains),
       allowedTools: textToList(allowedTools),
       blockedTools: textToList(blockedTools),
+      memoRequiredDestinations: memoDestinations,
+    };
     });
   }
 
+  /** Seed every text/list editor field from a server policy document. */
+  function applyLoadedPolicy(nextPolicy: PolicyConfig) {
+    setPolicy(nextPolicy);
+    setAllowedDomains(listToText(nextPolicy.allowedDomains));
+    setBlockedDomains(listToText(nextPolicy.blockedDomains));
+    setAllowedTools(listToText(nextPolicy.allowedTools));
+    setBlockedTools(listToText(nextPolicy.blockedTools));
+    setMemoDestinations(nextPolicy.memoRequiredDestinations ?? []);
+    setMemoDestinationsText("");
+    setMemoIssues([]);
+    setSelectedMemoDestination("");
+  }
+
+  function handleAddMemoDestinations() {
+    if (!isOperator || writeDisabled) return;
+    const result = applyMemoDestinationBatch(memoDestinations, memoDestinationsText);
+    setMemoDestinations(result.destinations);
+    setMemoIssues(result.rejected);
+    if (result.added.length > 0) {
+      setMemoDestinationsText("");
+      setValidationGate(INITIAL_POLICY_VALIDATION_GATE);
+    }
+  }
+
+  function handleRemoveMemoDestination(destination: string) {
+    if (!isOperator || writeDisabled) return;
+    const next = removeMemoDestination(memoDestinations, destination);
+    setMemoDestinations(next);
+    setMemoIssues([]);
+    if (canonicalizeMemoDestination(selectedMemoDestination) === canonicalizeMemoDestination(destination)) {
+      setSelectedMemoDestination("");
+    }
+    setValidationGate(INITIAL_POLICY_VALIDATION_GATE);
   /** Write a rule-list draft back to the corresponding textarea state. */
   function setListFieldValues(field: RuleListField, values: string[]) {
     const text = listToText(values);
@@ -625,6 +675,7 @@ export function PolicyEditor({
         return;
       }
 
+      applyLoadedPolicy(payload.policy);
       setPolicy(payload.policy);
       setBaselinePolicy(payload.policy);
       setBaselineAccountKey(accountKey);
@@ -674,6 +725,7 @@ export function PolicyEditor({
         return;
       }
 
+      applyLoadedPolicy(payload.policy);
       setPolicy(payload.policy);
       setBaselinePolicy(payload.policy);
       setBaselineAccountKey(accountKey);
@@ -887,6 +939,7 @@ export function PolicyEditor({
         return false;
       }
 
+      applyLoadedPolicy(payload.policy);
       setPolicy(payload.policy);
       setBaselinePolicy(payload.policy);
       setBaselineAccountKey(accountKey);
@@ -1177,6 +1230,7 @@ export function PolicyEditor({
         return;
       }
 
+      applyLoadedPolicy(payload.policy);
       setPolicy(payload.policy);
       setBaselinePolicy(payload.policy);
       setBaselineAccountKey(accountKey);
@@ -1276,6 +1330,7 @@ export function PolicyEditor({
         throw new Error(payload.error ?? "Failed to save imported policy.");
       }
 
+      applyLoadedPolicy(payload.policy);
       setPolicy(payload.policy);
       setBaselinePolicy(payload.policy);
       setBaselineAccountKey(accountKey);
@@ -1962,6 +2017,114 @@ export function PolicyEditor({
         </Card>
       </section>
 
+      <Card>
+        <CardHeader>
+          <CardTitle>Memo-required Stellar destinations</CardTitle>
+          <CardDescription>
+            Payments to these accounts are blocked with MEMO_REQUIRED_MISSING when no memo is supplied. Paste one
+            or more addresses, review the additions inline, and remove entries individually. Changes stay in the
+            draft until you validate and activate the policy.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="space-y-2">
+            <label
+              htmlFor="memo-destinations-input"
+              className="text-xs font-medium uppercase tracking-wider text-[hsl(var(--muted-foreground))]"
+            >
+              Add destinations (one per line or comma separated)
+            </label>
+            <textarea
+              id="memo-destinations-input"
+              data-testid="memo-destinations-input"
+              className="min-h-24 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 font-mono text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+              value={memoDestinationsText}
+              disabled={writeDisabled}
+              onChange={(event) => setMemoDestinationsText(event.target.value)}
+              placeholder="G... Stellar account"
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                data-testid="memo-destinations-add"
+                variant="outline"
+                size="sm"
+                disabled={writeDisabled || !memoDestinationsText.trim()}
+                onClick={handleAddMemoDestinations}
+              >
+                Add destinations
+              </Button>
+              {!isOperator ? (
+                <span className="text-xs text-[hsl(var(--muted-foreground))]">
+                  Viewer mode: editing is disabled.
+                </span>
+              ) : null}
+            </div>
+            {memoIssues.length > 0 ? (
+              <ul data-testid="memo-destinations-issues" role="alert" className="space-y-1 text-xs text-rose-400">
+                {memoIssues.map((issue, index) => (
+                  <li key={`${issue.code}-${issue.input}-${index}`}>{issue.message}</li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+
+          {memoDestinations.length === 0 ? (
+            <p className="text-sm text-[hsl(var(--muted-foreground))]">No memo-required destinations yet.</p>
+          ) : (
+            <ul data-testid="memo-destinations-list" className="space-y-1">
+              {memoDestinations.map((entry) => {
+                const valid = isValidMemoDestination(entry);
+                const selected =
+                  canonicalizeMemoDestination(selectedMemoDestination) === canonicalizeMemoDestination(entry);
+                return (
+                  <li
+                    key={entry}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[hsl(var(--border))] p-2 text-sm"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <button
+                        type="button"
+                        data-testid={`memo-destination-select-${entry}`}
+                        aria-pressed={selected}
+                        className={`w-full break-all text-left font-mono text-xs ${selected ? "text-[hsl(var(--accent))]" : ""}`}
+                        onClick={() => setSelectedMemoDestination(entry)}
+                      >
+                        {entry}
+                      </button>
+                      {!valid ? (
+                        <p role="status" className="text-xs text-rose-400">
+                          Invalid Stellar account: not a 56-character G address with a valid checksum.
+                        </p>
+                      ) : null}
+                    </div>
+                    {isOperator ? (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        data-testid={`memo-destination-remove-${entry}`}
+                        aria-label={`Remove ${entry}`}
+                        disabled={writeDisabled}
+                        onClick={() => handleRemoveMemoDestination(entry)}
+                      >
+                        Remove
+                      </Button>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
+          <div data-testid="memo-rule-example" role="note" className="rounded-lg bg-[hsl(var(--muted)/0.25)] p-3 text-sm">
+            <p className="text-xs font-semibold uppercase tracking-wider text-[hsl(var(--muted-foreground))]">
+              Existing memo rule example
+            </p>
+            <p className="mt-1">
+              {describeMemoRuleExample(selectedMemoDestination, { memoRequiredDestinations: memoDestinations }).rule}
+            </p>
+          </div>
+        </CardContent>
+      </Card>
       <details>
         <summary className="cursor-pointer">Bulk actions</summary>
         <section className="grid gap-4 lg:grid-cols-2">
@@ -3110,6 +3273,11 @@ function PolicyDiff({ entryA, entryB }: { entryA: PolicyHistoryEntry; entryB: Po
         <ListDiffSection label="Blocked domains" a={a.blockedDomains} b={b.blockedDomains} />
         <ListDiffSection label="Allowed tools" a={a.allowedTools} b={b.allowedTools} />
         <ListDiffSection label="Blocked tools" a={a.blockedTools} b={b.blockedTools} />
+        <ListDiffSection
+          label="Memo-required destinations"
+          a={a.memoRequiredDestinations ?? []}
+          b={b.memoRequiredDestinations ?? []}
+        />
       </div>
     </div>
   );

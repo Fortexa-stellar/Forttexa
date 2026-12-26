@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 
+import type { Memo } from "@stellar/stellar-sdk";
 import { validateRequestTimestamp } from "@/lib/stellar/request-timestamp-skew";
+import { validateMemo, type MemoType } from "@/lib/stellar/memo";
+import { readStellarMemo } from "@/lib/stellar/typed-memo";
 import {
   parseXlmNumberToStroops,
   parseXlmToStroops,
@@ -26,7 +29,9 @@ export type PaymentBuildParams = {
   amountXLM: string;
   asset: StellarAssetId;
   memo?: string;
+  memoType?: MemoType;
   network: StellarNetworkId;
+  requestTimestampMs?: number;
 };
 
 export type VerifyPaymentQuoteResult =
@@ -157,18 +162,29 @@ export function normalizeAmountXLM(amount: number | string): string {
   return parsed.toFixed(7);
 }
 
+function normalizeMemoValue(memoType: MemoType | undefined, memo: string): string {
+  if (!memoType || memoType === "text") {
+    return memo.slice(0, 28);
+  }
+  const result = validateMemo(memoType, memo);
+  return result.ok ? result.value : memo;
+}
+
 export function buildDecisionReceipt(input: {
   destination: string;
   amountXLM: number | string;
   asset?: StellarAssetId;
   memo?: string;
+  memoType?: MemoType;
   network?: StellarNetworkId;
 }): PaymentQuote {
+  const memoType = input.memoType ?? "text";
   const normalized = {
     destination: input.destination.trim().toUpperCase(),
     amountXLM: normalizeAmountXLM(input.amountXLM),
     asset: input.asset ?? "native",
-    memo: (input.memo ?? "").slice(0, 28),
+    memo: normalizeMemoValue(memoType, input.memo ?? ""),
+    ...(memoType !== "text" ? { memoType } : {}),
     network: input.network ?? "testnet",
   };
 
@@ -184,6 +200,7 @@ export function buildPaymentQuoteFromDecision(input: {
   destination: string;
   amountXLM: number;
   memo?: string;
+  memoType?: MemoType;
   actionId: string;
   network?: StellarNetworkId;
   nowMs?: number;
@@ -192,6 +209,7 @@ export function buildPaymentQuoteFromDecision(input: {
     destination: input.destination,
     amountXLM: input.amountXLM,
     memo: input.memo ?? `fortexa:${input.actionId}`,
+    memoType: input.memoType,
     network: input.network,
   });
 }
@@ -233,11 +251,13 @@ export function validateDecisionReceipt(
   }
 
   try {
+    const receiptMemoType = receipt.memoType ?? "text";
     const normalized = {
       destination: receipt.destination.trim().toUpperCase(),
       amountXLM: normalizeAmountXLM(receipt.amountXLM),
       asset: receipt.asset,
-      memo: receipt.memo.slice(0, 28),
+      memo: normalizeMemoValue(receiptMemoType, receipt.memo),
+      ...(receiptMemoType !== "text" ? { memoType: receiptMemoType } : {}),
       network: receipt.network,
     };
 
@@ -318,11 +338,17 @@ export function verifyPaymentAgainstQuote(
 
   const { quote } = gate;
 
+  const requestMemoType = request.memoType ?? "text";
+  const quoteMemoType = quote.memoType ?? "text";
   const normalizedRequest = {
     destination: request.destination.trim().toUpperCase(),
     amountXLM: normalizeAmountXLM(request.amountXLM),
     asset: request.asset,
-    memo: (request.memo ?? quote.memo).slice(0, 28),
+    memo:
+      request.memo !== undefined
+        ? normalizeMemoValue(requestMemoType, request.memo)
+        : quote.memo,
+    memoType: requestMemoType,
     network: request.network,
   };
 
@@ -350,6 +376,15 @@ export function verifyPaymentAgainstQuote(
       status: 403,
       error: "Asset does not match the authorized payment quote.",
       field: "asset",
+    };
+  }
+
+  if (normalizedRequest.memoType !== quoteMemoType) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Memo type does not match the authorized payment quote.",
+      field: "memo",
     };
   }
 
@@ -402,23 +437,11 @@ export type VerifySignedPaymentQuoteResult =
     };
 
 /**
- * Reads the text of a transaction memo, or `null` when the memo is not a text
- * memo. A decoded memo carries its text as a UTF-8 `Buffer`, while one built
- * in-process still carries the original string, so both shapes are normalized.
+ * Reads a transaction memo as its type and canonical value. Returns `null`
+ * when the memo type is not one Fortexa supports.
  */
-function readTextMemoValue(memo: Memo): string | null {
-  if (memo.type !== MemoText) {
-    return null;
-  }
-
-  const value = memo.value;
-  if (typeof value === "string") {
-    return value;
-  }
-  if (Buffer.isBuffer(value)) {
-    return value.toString("utf8");
-  }
-  return null;
+function readTransactionMemo(memo: Memo): { memoType: MemoType; memo: string } | null {
+  return readStellarMemo(memo);
 }
 
 /**
@@ -556,8 +579,13 @@ export function verifySignedPaymentAgainstQuote(
     };
   }
 
-  const memoText = readTextMemoValue(transaction.memo);
-  if (memoText === null || memoText !== quote.memo) {
+  const transactionMemo = readTransactionMemo(transaction.memo);
+  const quoteMemoType = quote.memoType ?? "text";
+  if (
+    transactionMemo === null ||
+    transactionMemo.memoType !== quoteMemoType ||
+    transactionMemo.memo !== quote.memo
+  ) {
     return {
       ok: false,
       status: 403,

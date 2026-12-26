@@ -16,6 +16,7 @@ import { AllowanceEstimatePanel } from "@/components/allowance-estimate-panel";
 import { BatchPreflightPanel } from "@/components/batch-preflight-panel";
 import { DecisionBadge } from "@/components/decision-badge";
 import { DecisionResultView, type EngineDecisionResult } from "@/components/decision-result-view";
+import { MemoEditor } from "@/components/memo-editor";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -27,6 +28,7 @@ import { comparePlanRevisions, type PlanRevisionStep, type PlanReviewSummary } f
 import { formatRemainingQuoteTime, isQuoteExpired, parseQuoteExpiry, remainingQuoteMs } from "@/lib/stellar/quote-expiry";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
 import { demoScenarios } from "@/lib/scenarios/seed";
+import { validateMemo, type MemoType } from "@/lib/stellar/memo";
 import type { AgentAction } from "@/lib/types/domain";
 import { cn } from "@/lib/utils/cn";
 import { truncateMiddle } from "@/lib/utils/format";
@@ -216,6 +218,8 @@ export function DecisionConsole() {
   // React re-renders with `signing` still cannot open a competing wallet prompt.
   const signingRef = useRef(false);
   const evaluationInFlight = useRef(false);
+  const memoInputRef = useRef<HTMLInputElement | null>(null);
+  const memoRevisionRef = useRef(0);
   const accountRef = useRef(userId ?? null);
   // Single-submission invariants for a built quote.
   const submittingRef = useRef(false);
@@ -230,6 +234,10 @@ export function DecisionConsole() {
     resultCode?: string;
     operationCodes?: string[];
     } | null>(null);
+  // Typed memo draft. Kept in component state only; never persisted client-side.
+  const [memoType, setMemoType] = useState<MemoType>("text");
+  const [memoValue, setMemoValue] = useState<string | null>(null);
+  const [memoServerError, setMemoServerError] = useState<string | null>(null);
   const [storedPlanRevisions, setStoredPlanRevisions] = useState<PlanRevisionState>({
     identity: planSessionIdentity,
     previous: null,
@@ -278,6 +286,12 @@ export function DecisionConsole() {
 
   const activeAction = generatedAction ?? selectedScenario?.action;
   const evaluatedAmount = activeAction?.amountXLM;
+  const defaultMemoValue = activeAction ? `fortexa:${activeAction.id}`.slice(0, 28) : "";
+  // An untouched text memo keeps the historical default. Any typed value is
+  // the exact value reviewed and submitted.
+  const effectiveMemoRaw = memoType === "text" && memoValue === null ? defaultMemoValue : (memoValue ?? "");
+  const memoValidation = validateMemo(memoType, effectiveMemoRaw);
+  const reviewedMemo = memoValidation.ok ? memoValidation.value : null;
   const parsedExecuteAmount = Number(executeAmount);
   const sendAmount =
     Number.isFinite(parsedExecuteAmount) && parsedExecuteAmount > 0 ? parsedExecuteAmount : evaluatedAmount;
@@ -301,6 +315,26 @@ export function DecisionConsole() {
     }
   }, [step, evaluatedAmount, executeAmount]);
 
+  /** A memo edit makes a prior decision/review stale: clear it so the user must re-run. */
+  function invalidateReviewForMemoChange() {
+    memoRevisionRef.current += 1;
+    resetPreparedXdr();
+    setAuthorizedAuditEntryId(null);
+    setDecisionData(null);
+  }
+
+  function handleMemoTypeChange(nextType: MemoType) {
+    setMemoType(nextType);
+    setMemoValue(null);
+    setMemoServerError(null);
+    invalidateReviewForMemoChange();
+  }
+
+  function handleMemoValueChange(nextValue: string) {
+    setMemoValue(nextValue);
+    setMemoServerError(null);
+    invalidateReviewForMemoChange();
+  }
   useEffect(() => {
     const nextAccount = userId ?? null;
     if (accountRef.current === nextAccount) return;
@@ -360,7 +394,14 @@ export function DecisionConsole() {
       return;
     }
 
+    if (!memoValidation.ok) {
+      setMessage(memoValidation.message);
+      memoInputRef.current?.focus?.();
+      return;
+    }
+
     // Guard synchronously because a second click can precede the disabled render.
+    const memoRevision = memoRevisionRef.current;
     evaluationInFlight.current = true;
     setLoading(true);
     setMessage(null);
@@ -374,9 +415,8 @@ export function DecisionConsole() {
               ? {
                   paymentQuoteInput: {
                     destination: destinationPreview,
-                    memo: (actionOverride ?? activeAction)
-                      ? `fortexa:${(actionOverride ?? activeAction)!.id}`.slice(0, 28)
-                      : undefined,
+                    memo: reviewedMemo ?? undefined,
+                    memoType,
                     network: "testnet" as const,
                   },
                 }
@@ -390,7 +430,8 @@ export function DecisionConsole() {
                 ? {
                     paymentQuoteInput: {
                       destination: destinationPreview,
-                      memo: `fortexa:${generatedAction.id}`.slice(0, 28),
+                      memo: reviewedMemo ?? undefined,
+                      memoType,
                       network: "testnet" as const,
                     },
                   }
@@ -403,7 +444,8 @@ export function DecisionConsole() {
                 ? {
                     paymentQuoteInput: {
                       destination: destinationPreview,
-                      memo: `fortexa:${activeAction.id}`.slice(0, 28),
+                      memo: reviewedMemo ?? undefined,
+                      memoType,
                       network: "testnet" as const,
                     },
                   }
@@ -417,6 +459,7 @@ export function DecisionConsole() {
       });
 
       const payload = (await response.json()) as DecisionApiResponse | { error: string };
+      if (memoRevision !== memoRevisionRef.current) return;
       if (!response.ok || "error" in payload) {
         const err = "error" in payload ? payload.error : "Decision evaluation failed.";
         setMessage(err);
@@ -512,6 +555,13 @@ export function DecisionConsole() {
       return;
     }
 
+    if (!memoValidation.ok || reviewedMemo === null) {
+      setMessage(memoValidation.ok ? "Enter a valid memo." : memoValidation.message);
+      memoInputRef.current?.focus?.();
+      return;
+    }
+
+    const memoRevision = memoRevisionRef.current;
     setPreparingXdr(true);
     setMessage(null);
     resetPreparedXdr();
@@ -540,16 +590,23 @@ export function DecisionConsole() {
           destination: normalizedDestination,
           amountXLM: amount.toFixed(7),
           asset: "native",
-          memo: `fortexa:${activeAction.id}`.slice(0, 28),
+          memo: reviewedMemo,
+          memoType,
           network: "testnet",
         }),
       });
 
       const buildPayload = (await buildResponse.json()) as BuildPaymentResponse;
+      if (memoRevision !== memoRevisionRef.current) return;
       if (building !== buildGeneration.current) return;
       if (!buildResponse.ok || buildPayload.error || !buildPayload.xdr ||
           buildPayload.decisionId !== authorizedAuditEntryId ||
           !buildPayload.quoteExpiresAt || !buildPayload.buildAuthorization) {
+        const serverMemoError = buildPayload.details?.fieldErrors?.memo?.[0] ?? null;
+        if (serverMemoError) {
+          setMemoServerError(serverMemoError);
+          memoInputRef.current?.focus?.();
+        }
         setMessage(buildPayload.error ?? "Failed to build XDR.");
         return;
       }
@@ -982,6 +1039,10 @@ export function DecisionConsole() {
                       {sourcePublicKey}
                     </p>
                   ) : null}
+                  <p className="text-xs break-all" data-testid="review-memo">
+                    <span className="text-[hsl(var(--muted-foreground))]">Memo ({memoType}): </span>
+                    <span className="font-mono">{reviewedMemo ?? "invalid memo"}</span>
+                  </p>
                 </div>
               </div>
             ) : null}
@@ -1029,6 +1090,16 @@ export function DecisionConsole() {
                 />
               </div>
             </div>
+
+            <MemoEditor
+              type={memoType}
+              value={effectiveMemoRaw}
+              onTypeChange={handleMemoTypeChange}
+              onValueChange={handleMemoValueChange}
+              serverError={memoServerError}
+              disabled={writeDisabled || signing || preparingXdr || loading}
+              inputRef={memoInputRef}
+            />
 
             {unsignedXdr ? (
               <Alert className="border-emerald-500/25 bg-emerald-500/8">

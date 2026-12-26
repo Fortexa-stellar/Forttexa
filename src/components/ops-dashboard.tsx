@@ -15,6 +15,7 @@ import {
 } from "@/lib/observability/metric-intervals";
 import { SubmitLeasePanel } from "@/components/submit-lease-panel";
 import type { MetricsSnapshot, OpsCounters } from "@/lib/observability/metrics";
+import type { MigrationReport } from "@/lib/readiness/migration-report";
 import {
   ANALYZER_AVAILABILITY_WINDOWS,
   DEFAULT_ANALYZER_AVAILABILITY_WINDOW,
@@ -73,6 +74,18 @@ type MetricsResponse = Omit<MetricsSnapshot, "timestamp" | "storage"> & {
   storage?: MetricsSnapshot["storage"];
 };
 
+type MigrationReportResponse = {
+  ok?: boolean;
+  report?: MigrationReport;
+  error?: string;
+};
+
+type MigrationDiagnosticsStatus = "loading" | "ok" | "admin_only" | "unavailable";
+
+type AuditExportResponse = {
+  scope: "all";
+  exportedBy: string;
+  entriesByUser: Record<string, Array<{ stellarTxHash?: string }>>;
 type AuditCountResponse = {
   count: number;
   timestamp: string;
@@ -182,6 +195,8 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
   const [loading, setLoading] = useState(true);
   const [txLoading, setTxLoading] = useState(true);
   const [integrityLoading, setIntegrityLoading] = useState(true);
+  const [migrationReport, setMigrationReport] = useState<MigrationReport | null>(null);
+  const [migrationStatus, setMigrationStatus] = useState<MigrationDiagnosticsStatus>("loading");
   const [metricIntervals, setMetricIntervals] = useState<MetricIntervalState>(INITIAL_METRIC_INTERVALS);
   const [recentSort, setRecentSort] = useState<{ key: "route" | "count" | "errorRate"; ascending: boolean }>({
     key: "errorRate",
@@ -304,6 +319,39 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
       }
     }
 
+    // Monotonic id so an older migration response can never overwrite a newer
+    // one after a refresh.
+    let latestMigrationRequest = 0;
+
+    async function loadMigrations() {
+      latestMigrationRequest += 1;
+      const requestId = latestMigrationRequest;
+      try {
+        const migrationResponse = await fetch("/api/ops/migrations", { cache: "no-store" });
+        if (migrationResponse.status === 401 || migrationResponse.status === 403) {
+          if (!cancelled && requestId === latestMigrationRequest) {
+            setMigrationReport(null);
+            setMigrationStatus("admin_only");
+          }
+          return;
+        }
+        if (!migrationResponse.ok) {
+          throw new Error("Failed to fetch migration diagnostics.");
+        }
+        const payload = (await migrationResponse.json()) as MigrationReportResponse;
+        if (cancelled || requestId !== latestMigrationRequest) return;
+        if (payload.report) {
+          setMigrationReport(payload.report);
+          setMigrationStatus("ok");
+        } else {
+          setMigrationReport(null);
+          setMigrationStatus("unavailable");
+        }
+      } catch {
+        if (!cancelled && requestId === latestMigrationRequest) {
+          setMigrationReport(null);
+          setMigrationStatus("unavailable");
+        }
     async function loadMetrics(): Promise<MetricsResponse> {
       latestPoll += 1;
       const poll = latestPoll;
@@ -371,11 +419,13 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
 
     void loadCore();
     void loadIntegrity();
+    void loadMigrations();
     // eslint-disable-next-line react-hooks/set-state-in-effect -- initial analyzer summary fetch on mount
     void loadAnalyzerAvailability(DEFAULT_ANALYZER_AVAILABILITY_WINDOW);
     const interval = window.setInterval(() => {
       void loadCore();
       void loadIntegrity();
+      void loadMigrations();
     }, 8000);
 
     return () => {
@@ -844,6 +894,63 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
         </Card>
       </section>
 
+      <Card data-testid="ops-migration-diagnostics">
+        <CardHeader>
+          <CardTitle>Migration diagnostics</CardTitle>
+          <CardDescription>
+            Recorded database revisions compared with this build&apos;s registry. Read-only: no upgrade is run and
+            no SQL, paths or connection details are shown.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3 text-sm">
+          {migrationStatus === "admin_only" ? (
+            <p data-testid="ops-migration-admin-only" className="text-[hsl(var(--muted-foreground))]">
+              Migration diagnostics are available to operators only.
+            </p>
+          ) : null}
+          {migrationStatus === "unavailable" ? (
+            <p data-testid="ops-migration-unavailable" className="text-red-300">
+              Migration diagnostics are unavailable. The next refresh will try again.
+            </p>
+          ) : null}
+          {migrationStatus === "loading" ? (
+            <p className="text-[hsl(var(--muted-foreground))]">Loading migration diagnostics...</p>
+          ) : null}
+          {migrationStatus === "ok" && migrationReport ? (
+            <>
+              <div className="grid gap-3 sm:grid-cols-4" data-testid="ops-migration-summary">
+                <div className="rounded-lg border border-[hsl(var(--border))] p-3">
+                  <p className="text-xs uppercase tracking-wider text-[hsl(var(--muted-foreground))]">Applied</p>
+                  <p className="text-xl font-semibold" data-testid="ops-migration-applied">{migrationReport.summary.applied}</p>
+                </div>
+                <div className="rounded-lg border border-[hsl(var(--border))] p-3">
+                  <p className="text-xs uppercase tracking-wider text-[hsl(var(--muted-foreground))]">Pending</p>
+                  <p className="text-xl font-semibold" data-testid="ops-migration-pending">{migrationReport.summary.pending}</p>
+                </div>
+                <div className="rounded-lg border border-[hsl(var(--border))] p-3">
+                  <p className="text-xs uppercase tracking-wider text-[hsl(var(--muted-foreground))]">Unexpected</p>
+                  <p className="text-xl font-semibold" data-testid="ops-migration-unexpected">{migrationReport.summary.unexpected}</p>
+                </div>
+                <div className="rounded-lg border border-[hsl(var(--border))] p-3">
+                  <p className="text-xs uppercase tracking-wider text-[hsl(var(--muted-foreground))]">Unreadable</p>
+                  <p className="text-xl font-semibold" data-testid="ops-migration-unreadable">{migrationReport.summary.unreadable}</p>
+                </div>
+              </div>
+              <ol data-testid="ops-migration-diagnostics-list" className="list-decimal space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
+                {migrationReport.diagnostics.map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+              </ol>
+              {migrationReport.readFailed ? (
+                <p className="text-amber-300">The recorded revision list could not be read.</p>
+              ) : null}
+              {migrationReport.truncated ? (
+                <p className="text-xs text-[hsl(var(--muted-foreground))]">Lists are truncated to a bounded number of items.</p>
+              ) : null}
+            </>
+          ) : null}
+        </CardContent>
+      </Card>
       <MetricIntervalsTable intervals={metricIntervals.intervals} />
     </div>
   );

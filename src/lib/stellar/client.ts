@@ -2,14 +2,14 @@ import {
   Asset,
   FeeBumpTransaction,
   Horizon,
-  Memo,
   Operation,
   Transaction,
   TransactionBuilder,
 } from "@stellar/stellar-sdk";
 
 import type { StellarPaymentRequest } from "@/lib/types/domain";
-import { assertMemoWithinByteLimit } from "@/lib/stellar/memo";
+import { buildStellarMemo, readStellarMemo } from "@/lib/stellar/typed-memo";
+import type { MemoType } from "@/lib/stellar/memo";
 import { assertStellarNetworkConfig, getStellarHorizonUrl } from "@/lib/stellar/network-config";
 import type { StellarTransactionReconciliationStatus } from "@/lib/stellar/reconciliation";
 
@@ -28,9 +28,7 @@ export async function getNativeBalance(publicKey: string) {
 export async function buildUnsignedPaymentTransaction(request: StellarPaymentRequest, sourcePublicKey: string) {
   // Refuse an oversized memo before any network call or XDR work, so the failure
   // is a validation error and not a late SDK exception.
-  if (request.memo !== undefined) {
-    assertMemoWithinByteLimit(request.memo);
-  }
+  const memo = buildStellarMemo(request.memoType ?? "text", request.memo ?? "Fortexa payment");
   const { networkPassphrase } = assertStellarNetworkConfig();
   const server = getHorizonServer();
   const sourceAccount = await server.loadAccount(sourcePublicKey);
@@ -46,7 +44,7 @@ export async function buildUnsignedPaymentTransaction(request: StellarPaymentReq
         amount: request.amountXLM,
       })
     )
-    .addMemo(Memo.text(request.memo ?? "Fortexa payment"))
+    .addMemo(memo)
     .setTimeout(180)
     .build();
 
@@ -61,7 +59,7 @@ export type SignedXdrSourceResult =
       ok: true;
       sourceAccount: string;
       isFeeBump: boolean;
-      payment: { destination: string; amountXLM: string; asset: "native"; memo?: string } | null;
+      payment: { destination: string; amountXLM: string; asset: "native"; memo?: string; memoType?: MemoType } | null;
     }
   | { ok: false; reason: "malformed" };
 
@@ -93,17 +91,13 @@ export function decodeSignedXdrSourceAccount(signedXdr: string): SignedXdrSource
   }
 
   const operation = decoded.operations.length === 1 ? decoded.operations[0] : undefined;
-  const memoValue = decoded.memo.type === "text" ? decoded.memo.value : undefined;
+  const memoValue = readStellarMemo(decoded.memo);
   const payment = operation?.type === "payment" && operation.asset.isNative()
     ? {
         destination: operation.destination,
         amountXLM: operation.amount,
         asset: "native" as const,
-        memo: memoValue === undefined
-          ? undefined
-          : typeof memoValue === "string"
-            ? memoValue
-            : memoValue.toString("utf8"),
+        ...memoValue,
       }
     : null;
 

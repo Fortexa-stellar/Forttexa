@@ -120,6 +120,29 @@ export async function getDatabaseMigrationStatus() {
   }
 }
 
+/**
+ * Read the raw recorded migration revisions without running any migration.
+ * Returns ok: false on a read failure; never includes connection details.
+ */
+export async function readRecordedMigrationRevisions(): Promise<
+  | { configured: boolean; ok: true; revisions: unknown[] }
+  | { configured: boolean; ok: false }
+> {
+  const targetPool = getPool();
+  if (!targetPool) {
+    return { configured: false, ok: true, revisions: [] };
+  }
+
+  try {
+    const result = await targetPool.query<{ id: unknown }>(
+      "SELECT id FROM fortexa_schema_migrations"
+    );
+    return { configured: true, ok: true, revisions: result.rows.map((row) => row.id) };
+  } catch {
+    return { configured: true, ok: false };
+  }
+}
+
 export async function runWithDatabase<T>(
   operationName: string,
   action: (targetPool: Pool) => Promise<T>
