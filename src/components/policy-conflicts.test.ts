@@ -5,8 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // The suite runs without a DOM, so hook state is kept here and the real editor
 // is re-rendered by calling it, as in policy-editor.test.tsx.
 let hookIndex = 0;
+let refIndex = 0;
 let isOperator = true;
 const states: unknown[] = [];
+const refs: Array<{ current: unknown }> = [];
 const effects: Array<() => void> = [];
 
 vi.mock("react", async () => {
@@ -26,7 +28,13 @@ vi.mock("react", async () => {
     useEffect: (effect: () => void) => {
       effects.push(effect);
     },
+    useRef: (initial: unknown) => {
+      const index = refIndex++;
+      if (refs.length <= index) refs.push({ current: initial });
+      return refs[index];
+    },
     useCallback: (callback: unknown) => callback,
+    useMemo: (factory: () => unknown) => factory(),
   };
 });
 
@@ -71,6 +79,7 @@ function find(node: unknown, matches: (props: Props) => boolean): Props | undefi
 
 function render() {
   hookIndex = 0;
+  refIndex = 0;
   effects.length = 0;
   return PolicyEditor({ networkMatches: true, networkFingerprint: "testnet" });
 }
@@ -144,6 +153,7 @@ async function openEditor() {
 
 beforeEach(() => {
   isOperator = true;
+  refs.length = 0;
   states.length = 0;
   fetchMock.mockClear();
   vi.stubGlobal("fetch", fetchMock);
@@ -243,7 +253,64 @@ describe("policy conflicts in the editor", () => {
 
     press(byTestId("validate-draft-button"));
     await settle();
-    expect(JSON.parse(requests("POST")[0][1]!.body as string)).toEqual({ policy: POLICY });
+    expect(JSON.parse(requests("POST")[0][1]!.body as string)).toEqual({
+      policy: {
+        ...POLICY,
+        perTxCapStroops: "1000000000",
+        dailyCapStroops: "2000000000",
+      },
+    });
+  });
+
+  it("discards an in-flight validation response after a conflicting row is removed", async () => {
+    stubDocument();
+    type StubResponse = { ok: boolean; status: number; json: () => Promise<unknown> };
+    let resolveValidate: ((response: StubResponse) => void) | null = null;
+    const defaultFetch = fetchMock.getMockImplementation();
+    try {
+      fetchMock.mockImplementation((url, init) => {
+        if (url === "/api/policy/validate" && init?.method === "POST") {
+          return new Promise<StubResponse>((resolve) => {
+            resolveValidate = resolve;
+          });
+        }
+        if (url === "/api/policy") {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ policy: POLICY, version: 1 }),
+          });
+        }
+        if (url === "/api/stellar/network-config") {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ valid: true, fingerprint: "testnet" }),
+          });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ entries: [] }) });
+      });
+      await openEditor();
+
+      // Activation starts validation for the draft that still has the conflict row.
+      press(byTestId("activate-policy-button"));
+      expect(resolveValidate).not.toBeNull();
+
+      // Remove the conflicting row while the validation request is in flight.
+      press(byLabel("Remove Shared.Example.com from Allowed domains, line 2"));
+      // Re-render so the editor records the new draft key, as React would.
+      render();
+
+      // The server accepts the old draft, but that result is now stale.
+      resolveValidate!({ ok: true, status: 200, json: async () => ({ valid: true }) });
+      await settle();
+
+      expect(byTestId("activate-policy-button")!.disabled).toBe(true);
+      expect(byTestId("policy-validation-status")).toBeUndefined();
+      expect(requests("POST").filter(([url]) => url === "/api/policy")).toHaveLength(0);
+    } finally {
+      if (defaultFetch) fetchMock.mockImplementation(defaultFetch);
+    }
   });
 
   it("lets a viewer inspect conflicts without editing them", async () => {

@@ -7,7 +7,15 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import type { PolicyConfig } from "@/lib/types/domain";
-import { parsePolicyImport, policyImportMatchesActive, type PolicyExport } from "@/lib/policy/import-export";
+import {
+  exportPolicyDocument,
+  parsePolicyImport,
+  policyImportSections,
+  previewPolicyImportSections,
+  validateMergedPolicyImport,
+  type PolicyExport,
+  type PolicyImportSection,
+} from "@/lib/policy/import-export";
 import { generatePolicyDiff, groupDiffChanges } from "@/lib/validation/diff";
 import {
   buildPortableSettingsExport,
@@ -45,6 +53,8 @@ export function PolicyImportExport({
 }: PolicyImportExportProps) {
   const [importState, setImportState] = useState<ImportState>({ status: "idle" });
   const [importing, setImporting] = useState(false);
+  const [selectedSections, setSelectedSections] = useState<PolicyImportSection[]>([]);
+  const [undoDocument, setUndoDocument] = useState<PolicyExport | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   /**
@@ -143,12 +153,7 @@ export function PolicyImportExport({
         }
 
         const active = await loadActivePolicy();
-        const mismatch = policyImportMatchesActive(result.document, active);
-        if (mismatch) {
-          setImportState({ status: "error", error: mismatch });
-          return;
-        }
-
+        setSelectedSections([]);
         setImportState({
           status: "diff_preview",
           document: result.document,
@@ -184,9 +189,24 @@ export function PolicyImportExport({
   async function approveImport() {
     if (importState.status !== "diff_preview") return;
 
+    const validation = validateMergedPolicyImport(
+      importState.activePolicy,
+      importState.document.policy,
+      selectedSections,
+    );
+    if (!validation.ok) {
+      setImportState({
+        status: "error",
+        error: validation.errors.join("\n"),
+      });
+      return;
+    }
+
     setImporting(true);
     try {
-      await onImportApproved(importState.document);
+      const mergedDocument = exportPolicyDocument(validation.policy, importState.document.version);
+      setUndoDocument(exportPolicyDocument(importState.activePolicy, importState.document.version));
+      await onImportApproved(mergedDocument);
       setImportState({ status: "idle" });
     } catch (error) {
       setImportState({ status: "error", error: error instanceof Error ? error.message : "Import failed." });
@@ -233,6 +253,16 @@ export function PolicyImportExport({
             <Upload className="h-4 w-4" />
             Import Policy
           </Button>
+
+          {undoDocument && (
+            <Button
+              variant="outline"
+              onClick={() => void onImportApproved(undoDocument).finally(() => setUndoDocument(null))}
+              disabled={importing || !isOperator}
+            >
+              Undo import
+            </Button>
+          )}
 
           <input
             ref={fileInputRef}
@@ -328,34 +358,82 @@ export function PolicyImportExport({
 
   // Diff preview state: show changes before saving
   if (importState.status === "diff_preview") {
-    const diff = generatePolicyDiff(importState.activePolicy, importState.document.policy);
-    const grouped = groupDiffChanges(diff);
+    const preview = previewPolicyImportSections(
+      importState.activePolicy,
+      importState.document.policy,
+      selectedSections,
+    );
+    const mergedDiff = generatePolicyDiff(importState.activePolicy, preview.mergedPolicy);
+    const grouped = groupDiffChanges(mergedDiff);
 
     return (
       <Card className="border-amber-500/40 bg-amber-500/5">
         <CardHeader>
           <CardTitle>Review Changes</CardTitle>
           <CardDescription>
-            The imported policy will make {diff.changes.length} change(s). Review them below before
-            proceeding.
+            Select rule groups to import, then review the merged policy before proceeding.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
+          <fieldset className="space-y-2">
+            <legend className="text-sm font-semibold">Policy rule groups</legend>
+            {policyImportSections().map((section) => (
+              <label key={section} className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={selectedSections.includes(section)}
+                  onChange={(event) => {
+                    setSelectedSections((current) => event.target.checked
+                      ? [...current, section]
+                      : current.filter((item) => item !== section));
+                  }}
+                />
+                {section}
+              </label>
+            ))}
+          </fieldset>
+
+          {preview.sections.length > 0 && (
+            <div className="space-y-2">
+              {preview.sections.map((sectionPreview) => (
+                <div key={sectionPreview.section} className="rounded border p-2 text-xs">
+                  <p className="font-semibold">{sectionPreview.section}: {sectionPreview.status}</p>
+                  {sectionPreview.added.length > 0 && (
+                    <p className="text-emerald-400">Added: {sectionPreview.added.join(", ")}</p>
+                  )}
+                  {sectionPreview.replaced.length > 0 && (
+                    <p className="text-amber-400">Replaced/removed: {sectionPreview.replaced.join(", ")}</p>
+                  )}
+                  {sectionPreview.untouched.length > 0 && (
+                    <p className="text-[hsl(var(--muted-foreground))]">Untouched: {sectionPreview.untouched.join(", ")}</p>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {preview.conflicts.length > 0 && (
+            <Alert className="border-red-500/40 bg-red-500/10">
+              <AlertTitle>Cross-section conflicts</AlertTitle>
+              <AlertDescription>{preview.conflicts.join(" ")}</AlertDescription>
+            </Alert>
+          )}
+
           {/* Summary stats */}
           <div className="flex flex-wrap gap-3 text-sm">
-            {diff.summary.added > 0 && (
+            {mergedDiff.summary.added > 0 && (
               <span className="rounded-lg bg-emerald-500/15 px-3 py-1 text-emerald-400">
-                Added: <span className="font-semibold">{diff.summary.added}</span>
+                Added: <span className="font-semibold">{mergedDiff.summary.added}</span>
               </span>
             )}
-            {diff.summary.removed > 0 && (
+            {mergedDiff.summary.removed > 0 && (
               <span className="rounded-lg bg-red-500/15 px-3 py-1 text-red-400">
-                Removed: <span className="font-semibold">{diff.summary.removed}</span>
+                Removed: <span className="font-semibold">{mergedDiff.summary.removed}</span>
               </span>
             )}
-            {diff.summary.modified > 0 && (
+            {mergedDiff.summary.modified > 0 && (
               <span className="rounded-lg bg-amber-500/15 px-3 py-1 text-amber-400">
-                Modified: <span className="font-semibold">{diff.summary.modified}</span>
+                Modified: <span className="font-semibold">{mergedDiff.summary.modified}</span>
               </span>
             )}
           </div>
@@ -397,11 +475,20 @@ export function PolicyImportExport({
           <div className="flex gap-2 pt-4">
             <Button
               onClick={approveImport}
-              disabled={importing || !isOperator}
+              disabled={importing || !isOperator || selectedSections.length === 0 || preview.conflicts.length > 0}
               className="gap-2"
             >
-              {importing ? "Importing..." : "Import & Save"}
+              {importing ? "Applying..." : "Apply selected groups"}
             </Button>
+            {undoDocument && (
+              <Button
+                variant="outline"
+                onClick={() => void onImportApproved(undoDocument).finally(() => setUndoDocument(null))}
+                disabled={importing || !isOperator}
+              >
+                Undo import
+              </Button>
+            )}
             <Button onClick={cancelImport} variant="outline" disabled={importing}>
               Cancel
             </Button>

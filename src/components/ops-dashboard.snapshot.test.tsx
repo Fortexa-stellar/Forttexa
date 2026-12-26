@@ -12,6 +12,7 @@ import {
   recordStellarSubmitResult,
   resetMetrics,
 } from "@/lib/observability/metrics";
+import { measureStorageOperation } from "@/lib/observability/storage-metrics";
 import type { MetricsSnapshot } from "@/lib/observability/metrics";
 
 import { OpsDashboard } from "./ops-dashboard";
@@ -147,6 +148,25 @@ describe("OpsDashboard metrics snapshot counters", () => {
     // client-fetched cards next to them still show their initial loading state.
     expect(countersSection(markup)).not.toContain("Loading");
     expect(markup).toContain("Empty snapshot reads as zeroes.");
+  });
+
+  it("renders audit and policy latency ranges, sample counts, and failures", async () => {
+    const times = [10, 14];
+    await measureStorageOperation(
+      "audit",
+      "read",
+      async () => undefined,
+      () => times.shift()!,
+    );
+
+    const markup = renderDashboard(getMetricsSnapshot());
+
+    expect(markup).toContain('data-testid="ops-storage-metrics"');
+    expect(markup).toContain("audit store");
+    expect(markup).toContain("Range: 4.0 ms");
+    expect(markup).toContain("samples: 1 · failures: 0");
+    expect(markup).toContain("1-5 ms: 1");
+    expect(markup).toContain("policy store");
   });
 
   it("renders zeroes when the dashboard is rendered before any snapshot arrives", () => {

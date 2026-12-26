@@ -155,6 +155,7 @@ Fortexa currently does **not perform server-side signing or private-key custody*
 - Operators can forcefully revoke a compromised or stale session mapping via `DELETE /api/auth/wallet/revoke`. This deterministically removes the mapping from storage, requiring the user to reconnect their wallet.
 - Manual arbitrary wallet assignment in UI is removed.
 - `/api/stellar/balance` auto-syncs missing wallet mapping from session when possible.
+- Failed balance reads return a normalized Horizon category with a typed recovery action; the wallet card keeps the last successful observation separate from the current error and never retries a payment. See [docs/wallet-horizon-recovery.md](docs/wallet-horizon-recovery.md).
 
 ---
 
@@ -180,7 +181,44 @@ Before committing a policy change, operators can dry-run the unsaved draft from 
 
 Simulation is strictly read-only: it never saves the policy and never consumes usage. Saving still happens only through `POST /api/policy`. See `src/lib/decision/simulate.ts` and `POST /api/policy/simulate`.
 
+Rollback conflicts across two candidate revisions can be compared read-only from the Policy editor (A/B selection) or `POST /api/policy/rollback/compare`; see [docs/POLICY_ROLLBACK_CONFLICTS.md](docs/POLICY_ROLLBACK_CONFLICTS.md). Validation failures surface as a keyboard-accessible error summary that opens the affected editor section and focuses its control; see [docs/POLICY_VALIDATION_NAVIGATION.md](docs/POLICY_VALIDATION_NAVIGATION.md).
+
 ### 6.1b Batch Preflight (Console)
+
+### 6.1b In-Memory Agent Plan Comparison
+
+The AI planner keeps the latest two revisions in the decision console only; revisions are not persisted. The comparison aligns steps by their stable `id` (repeated ids pair by occurrence order), then reports additions, removals, relative order changes, and changed filter outcomes. It returns positions and outcomes only—not step contents, prompts, or prompt context. The console clears this comparison when the active wallet/user identity changes or authentication starts a session recheck.
+
+Example:
+
+```ts
+import { comparePlanRevisions } from "@/lib/ai/plan-filter";
+
+const diff = comparePlanRevisions(
+  [
+    { id: "lookup", status: "allowed", decision: "APPROVE" },
+    { id: "pay", status: "allowed", decision: "APPROVE" },
+  ],
+  [
+    { id: "pay", status: "dropped", decision: "BLOCK" },
+    { id: "lookup", status: "allowed", decision: "APPROVE" },
+  ],
+);
+console.log(diff.map(({ beforeIndex, afterIndex, changes }) => ({ beforeIndex, afterIndex, changes })));
+```
+
+Expected output:
+
+```json
+[
+  { "beforeIndex": 2, "afterIndex": 1, "changes": ["reordered", "outcome-changed"] },
+  { "beforeIndex": 1, "afterIndex": 2, "changes": ["reordered"] }
+]
+```
+
+Reproduce the example assertion and edge-case coverage with `npm test -- src/lib/ai/plan-filter.test.ts`.
+
+### 6.1c Batch Preflight (Console)
 
 The Console's **Batch preflight** card lets an operator paste or load a local JSON file of independently evaluated actions and see each decision *without executing anything*. It is also available as `POST /api/decision/preflight` (operator role, rate limited).
 
@@ -215,6 +253,10 @@ Expected sanitized export:
 ```
 
 See `src/lib/decision/batch-preflight.ts` and `src/components/batch-preflight-panel.tsx`.
+
+### 6.1d Policy Draft Recovery
+
+Unsaved policy edits are recovered after navigation or reload from a versioned `sessionStorage` draft scoped to the signed-in account and baseline revision. The editor offers a validated diff with explicit Restore and Discard controls, lists stale drafts from older revisions separately, clears drafts on sign-out or successful save, and keeps editing available when storage is blocked. Restoring a draft recomputes the allow/block conflict diagnostics and never restores a draft from another account. See [docs/policy-draft-recovery.md](docs/policy-draft-recovery.md) for a reproducible example.
 
 ### 6.2 Signed XDR Payment Path
 
@@ -254,6 +296,7 @@ Additional behavior:
 - Each decision has a stable deep link (`/activity?entry=<id>`) backed by the user-scoped `GET /api/audit/{id}` lookup; see [docs/audit-deep-links.md](docs/audit-deep-links.md).
 - Export endpoint supports `mine` and `all` scopes in JSON/CSV.
 - The activity timeline can reconcile a submitted payment against Stellar Testnet on demand via `GET /api/stellar/transaction-status?auditEntryId=…`. The lookup is read-only, resolves the transaction hash from the caller's own audit entry (never from the request), and reports one of `confirmed`, `unsuccessful`, `not_found`, or `unavailable`. It never submits or re-submits a transaction.
+- `/activity` keeps the bounded UTC decision-summary window with selected-cell drill-down, and adds a server-side spending comparison across two equal adjacent UTC windows with exact per-asset totals, duplicate-reference handling, incomplete-record counts and an accessible table. See [docs/activity-spending-comparison.md](docs/activity-spending-comparison.md).
 
 ### Hash chain integrity
 
@@ -446,6 +489,16 @@ Run the standalone demo runner (prints expected vs actual for every seeded scena
 npm run demo:scenarios
 ```
 
+### Offline policy export comparison
+
+Compare two exported policy files against the seeded scenarios without a database, network, or wallet. The comparison uses the shared export parser, seeded scenario cases, and simulation engine with a documented fixed clock (`2026-01-15T12:00:00.000Z`) and usage snapshot (`spentXLM=42`, `toolCalls=2`).
+
+```bash
+npm run policy:compare -- --baseline baseline-export.json --candidate candidate-export.json --json --fail-on-change
+```
+
+Options: `--json` prints only the deterministic JSON report (scenario IDs, before/after outcomes, changed rule codes, and changed policy rule fields); `--fail-on-change` exits `1` when any scenario decision changes. Exit codes: `0` success/no change, `1` decision change with `--fail-on-change`, `2` input error. Output never includes file contents or wallet details.
+
 ### Replaying daily spend offline
 
 `src/lib/decision/replay.ts` replays an ordered list of sample actions against one policy and one initial usage snapshot. It is bounded to 100 actions, calls the shared `evaluateDecision` engine for every step, and carries spend forward using the same rule the live `/api/decision` route applies: `APPROVE` and `WARN` consume the amount plus one tool call, while `BLOCK` and `REQUIRE_APPROVAL` consume nothing.
@@ -620,6 +673,33 @@ JSON `POST` routes that accept request bodies enforce a shared size limit before
 - `GET /api/policy/history` (`operator`)
 - `POST /api/policy/rollback` (`operator`)
 - `POST /api/policy/rollback/preview` (`operator`) — read-only rollback impact preview
+- `POST /api/policy/rollback/compare` (`operator`) — read-only comparison of rollback conflicts across two candidate revisions ([details](docs/POLICY_ROLLBACK_CONFLICTS.md))
+
+#### Selective policy import example
+
+In the Policy editor, choose **Import Policy**, select one or more rule groups (for
+example `allowedDomains`), and apply the previewed merge as a draft. Unselected
+groups are untouched. Example merge input:
+
+```ts
+mergePolicyImportSections(
+  { ...activePolicy, allowedDomains: ["api.example.com"] },
+  { ...activePolicy, allowedDomains: ["api.example.com", "data.example.com"] },
+  ["allowedDomains"],
+)
+```
+
+Expected result:
+
+```json
+{
+  "allowedDomains": ["api.example.com", "data.example.com"]
+}
+```
+
+The preview reports added (`data.example.com`), replaced, and untouched values.
+The import is blocked if the complete merged policy is invalid or if an identifier
+is simultaneously allowed and blocked.
 
 When a policy save returns a version conflict, the policy editor can compare the
 loaded baseline, local draft, and latest server policy. Non-overlapping field
@@ -886,6 +966,8 @@ Common Stellar Horizon failures during the signed payment flow:
 - **`tx_insufficient_fee`**: The provided fee is below the current network minimum. Increase the base fee.
 - **`op_no_destination`**: The destination account does not exist on the network. Verify the destination address.
 - **`op_underfunded`**: Your source wallet lacks the XLM necessary to complete the payment and satisfy the network base reserve.
+
+For wallet balance refresh failures, rate limits and offline recovery, see [docs/wallet-horizon-recovery.md](docs/wallet-horizon-recovery.md).
 
 ---
 

@@ -23,8 +23,19 @@ vi.mock("@/lib/storage/db", () => ({
 }));
 
 import { computeEntryHash, GENESIS_HASH, verifyHashChain } from "@/lib/audit/hash-chain";
-import { appendAuditEntry, countAuditEntriesWithStellarTxHash, listAuditEntries, listAuditEntriesInWindow } from "@/lib/storage/audit-store";
+import {
+  appendAuditEntry,
+  countAuditEntriesWithStellarTxHash,
+  getAuditExportSnapshot,
+  listAuditEntries,
+  listAuditEntriesInWindow,
+  listAuditExportPage,
+} from "@/lib/storage/audit-store";
 import { parseAuditWindow, summarizeDecisions } from "@/lib/audit/decision-summary";
+import {
+  getStorageMetricsSnapshot,
+  resetStorageMetrics,
+} from "@/lib/observability/storage-metrics";
 import type { AuditEntry } from "@/lib/types/domain";
 
 const storePath = join(process.env.FORTEXA_STORE_DIR!, "audit.json");
@@ -52,6 +63,7 @@ function makeEntry(id: string, timestamp = new Date().toISOString()): AuditEntry
 describe("audit-store append serialization", () => {
   beforeEach(async () => {
     runWithDatabaseMock.mockReset().mockResolvedValue({ available: false });
+    resetStorageMetrics();
     await fs.rm(process.env.FORTEXA_STORE_DIR!, { recursive: true, force: true });
   });
 
@@ -127,19 +139,60 @@ describe("audit-store append serialization", () => {
     expect(summarizeDecisions(dbRows, window)).toEqual(summarizeDecisions(fileRows, window));
   });
 
+  it("keeps equal-timestamp export pages in stable insertion order", async () => {
+    const sameTimestamp = "2026-01-02T00:00:00.000Z";
+    await appendAuditEntry(USER_ID, makeEntry("first-equal", sameTimestamp));
+    await appendAuditEntry(USER_ID, makeEntry("second-equal", sameTimestamp));
+    await appendAuditEntry(USER_ID, makeEntry("third-equal", sameTimestamp));
+
+    const snapshot = await getAuditExportSnapshot(USER_ID);
+    const first = await listAuditExportPage(USER_ID, undefined, 0, snapshot.upperBound, 2);
+    const second = await listAuditExportPage(
+      USER_ID,
+      undefined,
+      first.at(-1)!.sequence,
+      snapshot.upperBound,
+      2,
+    );
+
+    expect(first.map(({ entry }) => entry.id)).toEqual(["first-equal", "second-equal"]);
+    expect(second.map(({ entry }) => entry.id)).toEqual(["third-equal"]);
+  });
+
+  it("excludes concurrent appends above the captured export sequence ceiling", async () => {
+    await appendAuditEntry(USER_ID, makeEntry("snapshot-first"));
+    await appendAuditEntry(USER_ID, makeEntry("snapshot-second"));
+    const snapshot = await getAuditExportSnapshot(USER_ID);
+    await appendAuditEntry(USER_ID, makeEntry("concurrent-later"));
+
+    const page = await listAuditExportPage(USER_ID, undefined, 0, snapshot.upperBound, 10);
+
+    expect(snapshot.totalRows).toBe(2);
+    expect(page.map(({ entry }) => entry.id)).toEqual(["snapshot-first", "snapshot-second"]);
+  });
+
+  it("records storage reads and writes with bounded metrics", async () => {
+    await appendAuditEntry(USER_ID, makeEntry("metrics-entry"));
+    await listAuditEntries(USER_ID);
+
+    const auditMetrics = getStorageMetricsSnapshot().stores[0]!;
+    expect(auditMetrics.operations.write.sampleCount).toBe(1);
+    expect(auditMetrics.operations.read.sampleCount).toBe(1);
+    expect(auditMetrics.operations.read.failureCount).toBe(0);
+    expect(auditMetrics.operations.write.latencyBuckets.reduce((sum, bucket) => sum + bucket.count, 0)).toBe(1);
+  });
+
   it("counts submitted rows in the file store, including repeated transaction hashes", async () => {
+    const submitted = ["unique-hash", "", "same-hash", "same-hash"];
+    const entries = submitted.map((stellarTxHash, index) => ({
+      ...makeEntry(`submitted-${index}`),
+      stellarTxHash,
+    }));
     await fs.mkdir(process.env.FORTEXA_STORE_DIR!, { recursive: true });
     await fs.writeFile(
       storePath,
       JSON.stringify({
-        auditByUser: {
-          operator: [
-            { ...makeEntry("submitted-1"), stellarTxHash: "unique-hash" },
-            { ...makeEntry("pending"), stellarTxHash: "" },
-            { ...makeEntry("submitted-2"), stellarTxHash: "same-hash" },
-          ],
-          viewer: [{ ...makeEntry("submitted-3"), stellarTxHash: "same-hash" }],
-        },
+        auditByUser: { operator: entries.slice(0, 3), viewer: entries.slice(3) },
         usageByUser: {},
       }),
       "utf8",
@@ -198,6 +251,7 @@ describe("audit-store append serialization", () => {
         })),
       ),
     ).toBe(true);
+    expect(getStorageMetricsSnapshot().stores[0]!.operations.write.failureCount).toBe(1);
   });
 
   it("rolls back a failed database insert and does not fall back to a file append", async () => {

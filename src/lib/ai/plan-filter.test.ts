@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { filterPlanAgainstLivePolicy } from "@/lib/ai/plan-filter";
+import {
+  comparePlanRevisions,
+  filterPlanAgainstLivePolicy,
+  type PlanRevisionStep,
+} from "@/lib/ai/plan-filter";
 import { PLAN_ERRORS } from "@/lib/ai/plan-errors";
 import type { AgentPlanInput } from "@/lib/validation/schemas";
 
@@ -215,5 +219,117 @@ describe("filterPlanAgainstLivePolicy", () => {
       expect(String(call[0])).not.toContain(secret);
     }
     logSpy.mockRestore();
+  });
+});
+
+describe("comparePlanRevisions", () => {
+  it("pairs duplicate step ids by occurrence order and reports additions and removals", () => {
+    const before: PlanRevisionStep[] = [
+      { id: "lookup", status: "allowed", decision: "APPROVE" },
+      { id: "lookup", status: "allowed", decision: "WARN" },
+      { id: "old", status: "dropped", decision: "BLOCK" },
+    ];
+    const after: PlanRevisionStep[] = [
+      { id: "lookup", status: "allowed", decision: "WARN" },
+      { id: "lookup", status: "allowed", decision: "APPROVE" },
+      { id: "new", status: "allowed", decision: "APPROVE" },
+    ];
+
+    expect(comparePlanRevisions(before, after)).toEqual([
+      {
+        beforeIndex: 1,
+        afterIndex: 1,
+        beforeStatus: "allowed",
+        afterStatus: "allowed",
+        beforeDecision: "APPROVE",
+        afterDecision: "WARN",
+        changes: ["outcome-changed"],
+      },
+      {
+        beforeIndex: 2,
+        afterIndex: 2,
+        beforeStatus: "allowed",
+        afterStatus: "allowed",
+        beforeDecision: "WARN",
+        afterDecision: "APPROVE",
+        changes: ["outcome-changed"],
+      },
+      {
+        beforeIndex: null,
+        afterIndex: 3,
+        afterStatus: "allowed",
+        afterDecision: "APPROVE",
+        changes: ["added"],
+      },
+      {
+        beforeIndex: 3,
+        afterIndex: null,
+        beforeStatus: "dropped",
+        beforeDecision: "BLOCK",
+        changes: ["removed"],
+      },
+    ]);
+  });
+
+  it("marks every step whose relative order changed", () => {
+    const before: PlanRevisionStep[] = [
+      { id: "lookup", status: "allowed" },
+      { id: "quote", status: "allowed" },
+      { id: "pay", status: "allowed" },
+    ];
+    const after = [before[1], before[0], before[2]];
+
+    expect(comparePlanRevisions(before, after).map((row) => row.changes)).toEqual([
+      ["reordered"],
+      ["reordered"],
+      [],
+    ]);
+  });
+
+  it("matches the documented reordered and newly blocked example", () => {
+    const diff = comparePlanRevisions(
+      [
+        { id: "lookup", status: "allowed", decision: "APPROVE" },
+        { id: "pay", status: "allowed", decision: "APPROVE" },
+      ],
+      [
+        { id: "pay", status: "dropped", decision: "BLOCK" },
+        { id: "lookup", status: "allowed", decision: "APPROVE" },
+      ],
+    );
+
+    expect(diff.map(({ beforeIndex, afterIndex, changes }) => ({ beforeIndex, afterIndex, changes }))).toEqual([
+      { beforeIndex: 2, afterIndex: 1, changes: ["reordered", "outcome-changed"] },
+      { beforeIndex: 1, afterIndex: 2, changes: ["reordered"] },
+    ]);
+  });
+
+  it("reports a newly blocked step as a changed filter outcome", () => {
+    expect(
+      comparePlanRevisions(
+        [{ id: "pay", status: "allowed", decision: "APPROVE" }],
+        [{ id: "pay", status: "dropped", decision: "BLOCK" }],
+      ),
+    ).toEqual([
+      {
+        beforeIndex: 1,
+        afterIndex: 1,
+        beforeStatus: "allowed",
+        afterStatus: "dropped",
+        beforeDecision: "APPROVE",
+        afterDecision: "BLOCK",
+        changes: ["outcome-changed"],
+      },
+    ]);
+  });
+
+  it("does not expose step ids in the diff", () => {
+    const secretPrompt = "transfer my secret funds";
+    const diff = comparePlanRevisions(
+      [{ id: secretPrompt, status: "allowed" }],
+      [{ id: secretPrompt, status: "dropped" }],
+    );
+
+    expect(JSON.stringify(diff)).not.toContain(secretPrompt);
   });
 });

@@ -4,6 +4,8 @@ import { defaultPolicyConfig, readAmountStroops, validateNoDuplicateRules } from
 import { runWithDatabase } from "@/lib/storage/db";
 import { getFortexaStoreDir, getFortexaStorePath } from "@/lib/storage/paths";
 import type { PolicyConfig } from "@/lib/types/domain";
+import { measureStorageOperation } from "@/lib/observability/storage-metrics";
+import { parseStoredPolicy } from "@/lib/policy/migrations";
 
 const storePath = getFortexaStorePath("policy.json");
 const historyPath = getFortexaStorePath("policy-history.json");
@@ -64,6 +66,21 @@ type PolicyHistoryEntry = {
 type PolicyHistoryFile = {
   entries: PolicyHistoryEntry[];
 };
+
+/**
+ * Raised when a requested policy history revision does not exist.
+ * Callers can distinguish an inaccessible/missing revision from a revision
+ * whose evaluation simply produced no results.
+ */
+export class PolicyVersionNotFoundError extends Error {
+  public readonly version: number;
+
+  constructor(version: number) {
+    super(`Policy version v${version} not found in history.`);
+    this.name = "PolicyVersionNotFoundError";
+    this.version = version;
+  }
+}
 
 async function ensureStore() {
   await fs.mkdir(getFortexaStoreDir(), { recursive: true });
@@ -239,48 +256,50 @@ async function ensureDbPolicyState() {
 }
 
 export async function getPolicyConfig() {
-  const initialized = await ensureDbPolicyState();
-  if (initialized.available) {
-    const db = await runWithDatabase("getPolicyConfig", async (pool) => {
-      const result = await pool.query<{
-        policy: PolicyConfig;
-        updated_at: string;
-        version: number;
-      }>(
-        `
+  return measureStorageOperation("policy", "read", async () => {
+    const initialized = await ensureDbPolicyState();
+    if (initialized.available) {
+      const db = await runWithDatabase("getPolicyConfig", async (pool) => {
+        const result = await pool.query<{
+          policy: PolicyConfig;
+          updated_at: string;
+          version: number;
+        }>(
+          `
           SELECT policy, updated_at, version
           FROM fortexa_policy_state
           WHERE id = 1
         `
-      );
+        );
 
-      const row = result.rows[0];
-      if (!row) {
+        const row = result.rows[0];
+        if (!row) {
+          return {
+            policy: normalizePolicy(defaultPolicyConfig),
+            updatedAt: null,
+            version: 1,
+          };
+        }
+
         return {
-          policy: normalizePolicy(defaultPolicyConfig),
-          updatedAt: null,
-          version: 1,
+          policy: normalizePolicy(row.policy),
+          updatedAt: new Date(row.updated_at).toISOString(),
+          version: row.version ?? 1,
         };
+      });
+
+      if (db.available) {
+        return db.value;
       }
-
-      return {
-        policy: normalizePolicy(row.policy),
-        updatedAt: new Date(row.updated_at).toISOString(),
-        version: row.version ?? 1,
-      };
-    });
-
-    if (db.available) {
-      return db.value;
     }
-  }
 
-  const store = await readStore();
-  return {
-    policy: normalizePolicy(store.policy),
-    updatedAt: store.updatedAt ?? null,
-    version: store.version ?? 1,
-  };
+    const store = await readStore();
+    return {
+      policy: normalizePolicy(store.policy),
+      updatedAt: store.updatedAt ?? null,
+      version: store.version ?? 1,
+    };
+  });
 }
 
 export async function updatePolicyConfig(
@@ -288,72 +307,16 @@ export async function updatePolicyConfig(
   updatedBy?: string,
   options?: { expectedVersion?: number },
 ) {
-  const expectedVersion = options?.expectedVersion;
-  const initialized = await ensureDbPolicyState();
-  if (initialized.available) {
-    const db = await runWithDatabase("updatePolicyConfig", async (pool) => {
-      const now = new Date().toISOString();
-      const normalized = normalizePolicy(nextPolicy);
-      validateNoDuplicateRules(normalized);
+  return measureStorageOperation("policy", "write", async () => {
+    const expectedVersion = options?.expectedVersion;
+    const initialized = await ensureDbPolicyState();
+    if (initialized.available) {
+      const db = await runWithDatabase("updatePolicyConfig", async (pool) => {
+        const now = new Date().toISOString();
+        const normalized = normalizePolicy(nextPolicy);
+        validateNoDuplicateRules(normalized);
 
-      const current = await pool.query<{
-        version: number;
-        updated_at: string;
-      }>(
-        `
-          SELECT version, updated_at
-          FROM fortexa_policy_state
-          WHERE id = 1
-        `
-      );
-
-      const currentRow = current.rows[0];
-      const currentVersion = currentRow?.version ?? 1;
-      const currentUpdatedAt = currentRow
-        ? new Date(currentRow.updated_at).toISOString()
-        : null;
-
-      if (
-        typeof expectedVersion === "number" &&
-        expectedVersion !== currentVersion
-      ) {
-        throw new PolicyVersionConflict({
-          currentVersion,
-          currentUpdatedAt,
-          expectedVersion,
-        });
-      }
-
-      // Atomic compare-and-swap: refuse to overwrite if the version changed
-      // between the read above and this update (another writer won the race).
-      const nextVersion = currentVersion + 1;
-
-      const updateResult = expectedVersion === undefined
-        ? await pool.query(
-            `
-              UPDATE fortexa_policy_state
-              SET version = $1,
-                  updated_at = $2::timestamptz,
-                  policy = $3::jsonb
-              WHERE id = 1
-            `,
-            [nextVersion, now, JSON.stringify(normalized)]
-          )
-        : await pool.query(
-            `
-              UPDATE fortexa_policy_state
-              SET version = $1,
-                  updated_at = $2::timestamptz,
-                  policy = $3::jsonb
-              WHERE id = 1 AND version = $4
-            `,
-            [nextVersion, now, JSON.stringify(normalized), expectedVersion]
-          );
-
-      if (updateResult.rowCount === 0) {
-        // We expected to find version = expectedVersion but it changed under us.
-        // Re-read to report the new current version back to the caller.
-        const refreshed = await pool.query<{
+        const current = await pool.query<{
           version: number;
           updated_at: string;
         }>(
@@ -364,77 +327,184 @@ export async function updatePolicyConfig(
           `
         );
 
-        const refreshedRow = refreshed.rows[0];
-        throw new PolicyVersionConflict({
-          currentVersion: refreshedRow?.version ?? currentVersion,
-          currentUpdatedAt: refreshedRow
+        const currentRow = current.rows[0];
+        const currentVersion = currentRow?.version ?? 1;
+        const currentUpdatedAt = currentRow
+          ? new Date(currentRow.updated_at).toISOString()
+          : null;
+
+        if (
+          typeof expectedVersion === "number" &&
+          expectedVersion !== currentVersion
+        ) {
+          throw new PolicyVersionConflict({
+            currentVersion,
+            currentUpdatedAt,
+            expectedVersion,
+          });
+        }
+
+        // Atomic compare-and-swap: refuse to overwrite if the version changed
+        // between the read above and this update (another writer won the race).
+        const nextVersion = currentVersion + 1;
+
+        const updateResult = expectedVersion === undefined
+          ? await pool.query(
+            `
+              UPDATE fortexa_policy_state
+              SET version = $1,
+                  updated_at = $2::timestamptz,
+                  policy = $3::jsonb
+              WHERE id = 1
+            `,
+            [nextVersion, now, JSON.stringify(normalized)]
+            )
+          : await pool.query(
+            `
+              UPDATE fortexa_policy_state
+              SET version = $1,
+                  updated_at = $2::timestamptz,
+                  policy = $3::jsonb
+              WHERE id = 1 AND version = $4
+            `,
+            [nextVersion, now, JSON.stringify(normalized), expectedVersion]
+            );
+
+        if (updateResult.rowCount === 0) {
+          // We expected to find version = expectedVersion but it changed under us.
+          // Re-read to report the new current version back to the caller.
+          const refreshed = await pool.query<{
+            version: number;
+            updated_at: string;
+          }>(
+            `
+            SELECT version, updated_at
+            FROM fortexa_policy_state
+            WHERE id = 1
+            `
+          );
+
+          const refreshedRow = refreshed.rows[0];
+          throw new PolicyVersionConflict({
+            currentVersion: refreshedRow?.version ?? currentVersion,
+            currentUpdatedAt: refreshedRow
             ? new Date(refreshedRow.updated_at).toISOString()
             : currentUpdatedAt,
-          expectedVersion: expectedVersion ?? currentVersion,
-        });
+            expectedVersion: expectedVersion ?? currentVersion,
+          });
+        }
+
+        // Only after the state UPDATE succeeded do we append to history. This
+        // guarantees conflicting saves never pollute the version history.
+        await pool.query(
+          `
+            INSERT INTO fortexa_policy_history (version, updated_at, updated_by, policy)
+            VALUES ($1, $2::timestamptz, $3, $4::jsonb)
+          `,
+          [nextVersion, now, updatedBy ?? null, JSON.stringify(normalized)]
+        );
+
+        return {
+          policy: normalized,
+          updatedAt: now,
+          version: nextVersion,
+        };
+      });
+
+      if (db.available) {
+        return db.value;
       }
-
-      // Only after the state UPDATE succeeded do we append to history. This
-      // guarantees conflicting saves never pollute the version history.
-      await pool.query(
-        `
-          INSERT INTO fortexa_policy_history (version, updated_at, updated_by, policy)
-          VALUES ($1, $2::timestamptz, $3, $4::jsonb)
-        `,
-        [nextVersion, now, updatedBy ?? null, JSON.stringify(normalized)]
-      );
-
-      return {
-        policy: normalized,
-        updatedAt: now,
-        version: nextVersion,
-      };
-    });
-
-    if (db.available) {
-      return db.value;
     }
-  }
 
-  // File fallback: read the live store first so the precondition reflects the
-  // latest persisted state. The classic check-then-write race window remains,
-  // which is acceptable for a single-node fallback.
-  const current = await getPolicyConfig();
+    // File fallback: read the live store first so the precondition reflects the
+    // latest persisted state. The classic check-then-write race window remains,
+    // which is acceptable for a single-node fallback.
+    const current = await getPolicyConfig();
 
-  if (
-    typeof expectedVersion === "number" &&
-    expectedVersion !== (current.version ?? 1)
-  ) {
-    throw new PolicyVersionConflict({
-      currentVersion: current.version ?? 1,
-      currentUpdatedAt: current.updatedAt ?? null,
-      expectedVersion,
-    });
-  }
+    if (
+      typeof expectedVersion === "number" &&
+      expectedVersion !== (current.version ?? 1)
+    ) {
+      throw new PolicyVersionConflict({
+        currentVersion: current.version ?? 1,
+        currentUpdatedAt: current.updatedAt ?? null,
+        expectedVersion,
+      });
+    }
 
-  const historyStore = await readHistoryStore();
-  const nextVersion = (current.version ?? 1) + 1;
-  const normalized = normalizePolicy(nextPolicy);
-  validateNoDuplicateRules(normalized);
+    const historyStore = await readHistoryStore();
+    const nextVersion = (current.version ?? 1) + 1;
+    const normalized = normalizePolicy(nextPolicy);
+    validateNoDuplicateRules(normalized);
 
-  const entry: PolicyHistoryEntry = {
-    version: nextVersion,
-    updatedAt: new Date().toISOString(),
-    updatedBy,
-    policy: normalized,
-  };
+    const entry: PolicyHistoryEntry = {
+      version: nextVersion,
+      updatedAt: new Date().toISOString(),
+      updatedBy,
+      policy: normalized,
+    };
 
-  const nextEntries = [...(historyStore.entries ?? []), entry];
-  await writeHistory(nextEntries);
+    const nextEntries = [...(historyStore.entries ?? []), entry];
+    await writeHistory(nextEntries);
 
-  return writeStore(normalized, nextVersion);
+    return writeStore(normalized, nextVersion);
+  });
 }
 
 export async function getPolicyHistory(limit = 20) {
+  return measureStorageOperation("policy", "read", async () => {
+    const initialized = await ensureDbPolicyState();
+    if (initialized.available) {
+      const db = await runWithDatabase("getPolicyHistory", async (pool) => {
+        const maxLimit = Math.max(1, limit);
+        const result = await pool.query<{
+          version: number;
+          updated_at: string;
+          updated_by: string | null;
+          policy: PolicyConfig;
+        }>(
+          `
+          SELECT version, updated_at, updated_by, policy
+          FROM fortexa_policy_history
+          ORDER BY version DESC
+          LIMIT $1
+        `,
+          [maxLimit]
+        );
+
+        return result.rows.map((row) => ({
+          version: row.version,
+          updatedAt: new Date(row.updated_at).toISOString(),
+          updatedBy: row.updated_by ?? undefined,
+          policy: normalizePolicy(row.policy),
+        }));
+      });
+
+      if (db.available) {
+        return db.value;
+      }
+    }
+
+    const history = await readHistoryStore();
+    const entries = [...(history.entries ?? [])].sort((a, b) => b.version - a.version);
+    return entries.slice(0, Math.max(1, limit)).map((entry) => ({
+      version: entry.version,
+      updatedAt: entry.updatedAt,
+      updatedBy: entry.updatedBy,
+      policy: normalizePolicy(entry.policy),
+    }));
+  });
+}
+
+/**
+ * Read one historical policy revision by number. Read-only: never activates
+ * or rewrites the revision. Throws PolicyVersionNotFoundError when the
+ * revision is not present in this store.
+ */
+export async function getPolicyVersionByNumber(version: number) {
   const initialized = await ensureDbPolicyState();
   if (initialized.available) {
-    const db = await runWithDatabase("getPolicyHistory", async (pool) => {
-      const maxLimit = Math.max(1, limit);
+    const db = await runWithDatabase("getPolicyVersionByNumber", async (pool) => {
       const result = await pool.query<{
         version: number;
         updated_at: string;
@@ -444,42 +514,49 @@ export async function getPolicyHistory(limit = 20) {
         `
           SELECT version, updated_at, updated_by, policy
           FROM fortexa_policy_history
-          ORDER BY version DESC
-          LIMIT $1
+          WHERE version = $1
+          LIMIT 1
         `,
-        [maxLimit]
+        [version]
       );
 
-      return result.rows.map((row) => ({
+      const row = result.rows[0];
+      if (!row) {
+        return null;
+      }
+
+      return {
         version: row.version,
         updatedAt: new Date(row.updated_at).toISOString(),
         updatedBy: row.updated_by ?? undefined,
         policy: normalizePolicy(row.policy),
-      }));
+      };
     });
 
     if (db.available) {
+      if (!db.value) {
+        throw new PolicyVersionNotFoundError(version);
+      }
       return db.value;
     }
   }
 
   const history = await readHistoryStore();
-  const entries = [...(history.entries ?? [])].sort((a, b) => b.version - a.version);
-  return entries.slice(0, Math.max(1, limit)).map((entry) => ({
+  const entry = [...(history.entries ?? [])].find((item) => item.version === version);
+
+  if (!entry) {
+    throw new PolicyVersionNotFoundError(version);
+  }
+
+  return {
     version: entry.version,
     updatedAt: entry.updatedAt,
     updatedBy: entry.updatedBy,
     policy: normalizePolicy(entry.policy),
-  }));
+  };
 }
 
 export async function rollbackPolicyVersion(version: number, updatedBy?: string) {
-  const history = await getPolicyHistory(100);
-  const target = history.find((entry) => entry.version === version);
-
-  if (!target) {
-    throw new Error(`Policy version v${version} not found in history.`);
-  }
-
+  const target = await getPolicyVersionByNumber(version);
   return updatePolicyConfig(target.policy, updatedBy ?? "rollback");
 }

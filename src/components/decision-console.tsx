@@ -23,9 +23,10 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Stepper } from "@/components/ui/stepper";
 import { signFreighterXdr, type FreighterSignErrorCode } from "@/lib/auth/freighter";
-import { useAuthSession } from "@/lib/auth/use-auth-session";
 import { PLAN_ERRORS } from "@/lib/ai/plan-errors";
-import type { PlanReviewSummary } from "@/lib/ai/plan-filter";
+import { comparePlanRevisions, type PlanRevisionStep, type PlanReviewSummary } from "@/lib/ai/plan-filter";
+import { formatRemainingQuoteTime, isQuoteExpired, parseQuoteExpiry, remainingQuoteMs } from "@/lib/stellar/quote-expiry";
+import { useAuthSession } from "@/lib/auth/use-auth-session";
 import { demoScenarios } from "@/lib/scenarios/seed";
 import { validateMemo, type MemoType } from "@/lib/stellar/memo";
 import type { AgentAction } from "@/lib/types/domain";
@@ -86,11 +87,22 @@ type BuildPaymentResponse = {
 type AgentPlanResponse = {
   ok?: boolean;
   error?: string;
+  code?: string;
   action?: AgentAction;
+  decision?: PlanRevisionStep["decision"];
   summary?: PlanReviewSummary;
 };
 
 type ToastItem = { id: string; kind: "success" | "error"; text: string };
+type PlanRevision = {
+  outcome: "allowed" | "blocked";
+  steps: PlanRevisionStep[];
+};
+type PlanRevisionState = {
+  identity: string;
+  previous: PlanRevision | null;
+  current: PlanRevision | null;
+};
 
 const WIZARD_STEPS = [
   { id: 1, label: "Intent" },
@@ -176,7 +188,8 @@ function PlanReviewSummaryView({
 }
 
 export function DecisionConsole() {
-  const { isOperator, loading: sessionLoading, userId } = useAuthSession();
+  const { isOperator, loading: sessionLoading, userId, wallet, email } = useAuthSession();
+  const planSessionIdentity = `${isOperator ? "operator" : "read-only"}:${wallet ?? email ?? userId ?? "anonymous"}`;
   const [step, setStep] = useState(1);
   const [intentMode, setIntentMode] = useState<"scenario" | "ai">("scenario");
   const [selectedScenarioId, setSelectedScenarioId] = useState(demoScenarios[0]?.id ?? "");
@@ -208,6 +221,9 @@ export function DecisionConsole() {
   const memoInputRef = useRef<HTMLInputElement | null>(null);
   const memoRevisionRef = useRef(0);
   const accountRef = useRef(userId ?? null);
+  // Single-submission invariants for a built quote.
+  const submittingRef = useRef(false);
+  const submittedBuildIdsRef = useRef<Set<string>>(new Set());
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [signError, setSignError] = useState<{ code: FreighterSignErrorCode; message: string } | null>(null);
 
@@ -222,6 +238,43 @@ export function DecisionConsole() {
   const [memoType, setMemoType] = useState<MemoType>("text");
   const [memoValue, setMemoValue] = useState<string | null>(null);
   const [memoServerError, setMemoServerError] = useState<string | null>(null);
+  const [storedPlanRevisions, setStoredPlanRevisions] = useState<PlanRevisionState>({
+    identity: planSessionIdentity,
+    previous: null,
+    current: null,
+  });
+  const planRevisions =
+    !sessionLoading && storedPlanRevisions.identity === planSessionIdentity
+      ? storedPlanRevisions
+      : { identity: planSessionIdentity, previous: null, current: null };
+  const revisionDiff =
+    planRevisions.previous && planRevisions.current
+      ? comparePlanRevisions(planRevisions.previous.steps, planRevisions.current.steps)
+      : [];
+
+  useEffect(() => {
+    // Reset comparison data when the user changes or auth starts a new session check.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setStoredPlanRevisions((stored) =>
+      stored.identity === planSessionIdentity && !sessionLoading
+        ? stored
+        : { identity: planSessionIdentity, previous: null, current: null },
+    );
+  }, [planSessionIdentity, sessionLoading]);
+
+  const buildGeneration = useRef(0);
+  const [quoteClock, setQuoteClock] = useState(() => Date.now());
+  const quoteDeadline = parseQuoteExpiry(paymentQuoteExpiresAt);
+  const quoteRemaining = remainingQuoteMs(quoteDeadline, quoteClock);
+  const quoteExpired = Boolean(unsignedXdr) && quoteRemaining === 0;
+
+  useEffect(() => {
+    if (quoteDeadline === null || quoteExpired) return;
+    const timer = setInterval(() => setQuoteClock(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [quoteDeadline, quoteExpired]);
+
+  useEffect(() => () => { buildGeneration.current += 1; }, []);
 
   const selectedScenario = useMemo(
     () => demoScenarios.find((s) => s.id === selectedScenarioId),
@@ -243,6 +296,17 @@ export function DecisionConsole() {
   const sendAmount =
     Number.isFinite(parsedExecuteAmount) && parsedExecuteAmount > 0 ? parsedExecuteAmount : evaluatedAmount;
   const destinationPreview = destination.trim().toUpperCase();
+
+  function recordPlanRevision(revision: PlanRevision) {
+    setStoredPlanRevisions((stored) => {
+      const current = stored.identity === planSessionIdentity ? stored.current : null;
+      return {
+        identity: planSessionIdentity,
+        previous: current,
+        current: revision,
+      };
+    });
+  }
 
   useEffect(() => {
     if (step === 4 && evaluatedAmount != null && !executeAmount) {
@@ -276,7 +340,10 @@ export function DecisionConsole() {
     if (accountRef.current === nextAccount) return;
 
     accountRef.current = nextAccount;
+    buildGeneration.current += 1;
     setDecisionData(null);
+    setPlanSummary(null);
+    setSelectedPlanItemId(null);
     setAuthorizedAuditEntryId(null);
     setPaymentBuildAuthorization(null);
     setPaymentQuoteExpiresAt(null);
@@ -291,6 +358,8 @@ export function DecisionConsole() {
   }, [userId]);
 
   function resetPreparedXdr() {
+    buildGeneration.current += 1;
+    setMessage(null);
     setPaymentBuildAuthorization(null);
     setPaymentQuoteExpiresAt(null);
     setUnsignedXdr("");
@@ -434,6 +503,9 @@ export function DecisionConsole() {
       const payload = (await response.json()) as AgentPlanResponse;
       setPlanSummary(payload.summary ?? null);
       if (!response.ok || payload.error || !payload.action) {
+        if (payload.code === PLAN_ERRORS.ENGINE_DENIED) {
+          recordPlanRevision({ outcome: "blocked", steps: [] });
+        }
         const err = payload.error ?? "AI action generation failed.";
         setGeneratedAction(null);
         setMessage(err);
@@ -443,6 +515,14 @@ export function DecisionConsole() {
 
       setGeneratedAction(payload.action);
       setSelectedPlanItemId(payload.action.id);
+      recordPlanRevision({
+        outcome: "allowed",
+        steps: [{
+          id: payload.action.id,
+          status: "allowed",
+          decision: payload.decision,
+        }],
+      });
       pushToast("success", "Action generated.");
     } catch (error) {
       const err = error instanceof Error ? error.message : "AI planning failed.";
@@ -485,11 +565,13 @@ export function DecisionConsole() {
     setPreparingXdr(true);
     setMessage(null);
     resetPreparedXdr();
+    const building = buildGeneration.current;
 
     try {
       const balanceResponse = await fetch("/api/stellar/balance");
       const balancePayload = (await balanceResponse.json()) as BalanceApiResponse;
 
+      if (building !== buildGeneration.current) return;
       if (!balanceResponse.ok || balancePayload.error) {
         setMessage(balancePayload.error ?? "Unable to load wallet.");
         return;
@@ -516,6 +598,7 @@ export function DecisionConsole() {
 
       const buildPayload = (await buildResponse.json()) as BuildPaymentResponse;
       if (memoRevision !== memoRevisionRef.current) return;
+      if (building !== buildGeneration.current) return;
       if (!buildResponse.ok || buildPayload.error || !buildPayload.xdr ||
           buildPayload.decisionId !== authorizedAuditEntryId ||
           !buildPayload.quoteExpiresAt || !buildPayload.buildAuthorization) {
@@ -528,6 +611,7 @@ export function DecisionConsole() {
         return;
       }
 
+      setQuoteClock(Date.now());
       setUnsignedXdr(buildPayload.xdr);
       setPaymentBuildAuthorization(buildPayload.buildAuthorization);
       setPaymentQuoteExpiresAt(buildPayload.quoteExpiresAt);
@@ -539,7 +623,7 @@ export function DecisionConsole() {
       );
       pushToast("success", `${amount} XLM payment ready to sign.`);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Payment preparation failed.");
+      if (building === buildGeneration.current) setMessage(error instanceof Error ? error.message : "Payment preparation failed.");
     } finally {
       setPreparingXdr(false);
     }
@@ -547,9 +631,19 @@ export function DecisionConsole() {
 
   async function signWithFreighter() {
     if (!ensureOperator() || !unsignedXdr) return;
+
+    const expiresAtMs = parseQuoteExpiry(paymentQuoteExpiresAt);
+    const startedAtMs = Date.now();
+    if (expiresAtMs === null || isQuoteExpired(expiresAtMs, startedAtMs)) {
+      setSignedXdrInput("");
+      setMessage("Payment quote expired. Rebuild the payment before signing.");
+      return;
+    }
+
     // A signing request is already waiting on the wallet: reusing the open
     // prompt instead of stacking a second one behind it.
     if (signingRef.current) return;
+    const signingGeneration = buildGeneration.current;
     signingRef.current = true;
     setSigning(true);
     setLoading(true);
@@ -562,6 +656,16 @@ export function DecisionConsole() {
         expectedNetworkPassphrase: networkPassphrase,
         sourcePublicKey: sourcePublicKey || undefined,
       });
+
+      // Recheck freshness after Freighter returns, before any submission.
+      if (buildGeneration.current !== signingGeneration) return;
+      const returnedAtMs = Date.now();
+      if (isQuoteExpired(expiresAtMs, returnedAtMs)) {
+        setSignedXdrInput("");
+        setMessage("Payment quote expired while signing. Rebuild the payment and sign again.");
+        pushToast("error", "Payment quote expired while signing.");
+        return;
+      }
 
       if (!result.ok) {
         setSignError({ code: result.code, message: result.message });
@@ -593,6 +697,23 @@ export function DecisionConsole() {
       return;
     }
 
+    const expiresAtMs = parseQuoteExpiry(paymentQuoteExpiresAt);
+    if (expiresAtMs === null || isQuoteExpired(expiresAtMs, Date.now())) {
+      setSignedXdrInput("");
+      setMessage("Payment quote expired. Rebuild the payment before submitting.");
+      return;
+    }
+
+    // Single-submission guard: reject re-submission of an already-submitted build.
+    if (submittingRef.current || (signingRef.current && !signedXdrArg)) return;
+    const submitKey = `${authorizedAuditEntryId}::${paymentBuildAuthorization}`;
+    if (submittedBuildIdsRef.current.has(submitKey)) {
+      setMessage("This payment was already submitted.");
+      return;
+    }
+
+    const submittingGeneration = buildGeneration.current;
+    submittingRef.current = true;
     setLoading(true);
     setSubmitErrorDetails(null);
     try {
@@ -617,6 +738,7 @@ export function DecisionConsole() {
         operationCodes?: string[];
       };
 
+      if (submittingGeneration !== buildGeneration.current) return;
       if (!submitResponse.ok || submitPayload.error || !submitPayload.payment) {
         setMessage(submitPayload.error ?? "Submit failed.");
         if (submitPayload.explanation) {
@@ -634,10 +756,12 @@ export function DecisionConsole() {
       const explorerUrl = submitPayload.explorerUrl ?? getExplorerUrl(submitPayload.payment.hash);
       setLastTxExplorerUrl(explorerUrl);
       setMessage(`Payment submitted: ${explorerUrl}`);
+      submittedBuildIdsRef.current.add(submitKey);
       pushToast("success", "Transaction submitted.");
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Submit failed.");
+      if (submittingGeneration === buildGeneration.current) setMessage(error instanceof Error ? error.message : "Submit failed.");
     } finally {
+      submittingRef.current = false;
       setLoading(false);
     }
   }
@@ -749,6 +873,51 @@ export function DecisionConsole() {
                     </p>
                   </div>
                 ) : null}
+                {planRevisions.previous && planRevisions.current ? (
+                  <section
+                    role="region"
+                    aria-labelledby="plan-revision-comparison-title"
+                    aria-live="polite"
+                    className="space-y-2 rounded-xl border border-[hsl(var(--border))] p-4 text-sm"
+                  >
+                    <h3 id="plan-revision-comparison-title" className="font-medium">
+                      Plan revision comparison
+                    </h3>
+                    <p className="text-[hsl(var(--muted-foreground))]">
+                      Previous revision: {planRevisions.previous.outcome}. Current revision:{" "}
+                      {planRevisions.current.outcome}.
+                      {planRevisions.current.outcome === "blocked"
+                        ? " The live policy blocked this revision; its step details are not available."
+                        : ""}
+                    </p>
+                    {planRevisions.current.outcome === "blocked" && planRevisions.current.steps.length === 0 ? (
+                      <p>Step-level alignment is unavailable for this blocked revision.</p>
+                    ) : revisionDiff.length > 0 ? (
+                      <ol className="space-y-1" aria-label="Plan revision changes">
+                        {revisionDiff.map((row, index) => {
+                          const labels = row.changes.map((change) => ({
+                            added: "Added",
+                            removed: "Removed",
+                            reordered: "Order changed",
+                            "outcome-changed": "Filter outcome changed",
+                          })[change]);
+                          const status = (value: PlanRevisionStep["status"] | undefined, decision: PlanRevisionStep["decision"]) =>
+                            value ? `${value}${decision ? ` (${decision})` : ""}` : "—";
+                          return (
+                            <li key={`${row.beforeIndex ?? "new"}-${row.afterIndex ?? "old"}-${index}`}>
+                              Step {row.afterIndex ?? row.beforeIndex}:{" "}
+                              {labels.length > 0 ? labels.join(", ") : "Unchanged"}{" "}
+                              ({status(row.beforeStatus, row.beforeDecision)} →{" "}
+                              {status(row.afterStatus, row.afterDecision)})
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    ) : (
+                      <p>No step changes.</p>
+                    )}
+                  </section>
+                ) : null}
                 {planSummary ? (
                   <PlanReviewSummaryView
                     summary={planSummary}
@@ -794,7 +963,7 @@ export function DecisionConsole() {
               Run evaluation
             </Button>
 
-            <DecisionResultView result={decisionData?.result} />
+            <DecisionResultView result={decisionData?.result} action={activeAction} />
 
             <div className="flex justify-between">
               <Button variant="ghost" onClick={() => setStep(1)} className="gap-2">
@@ -818,7 +987,7 @@ export function DecisionConsole() {
           <CardContent className="space-y-4">
             {decisionData ? (
               <>
-                <DecisionResultView result={decisionData.result} />
+                <DecisionResultView result={decisionData.result} action={activeAction} />
                 <Button onClick={() => runDecision(true)} disabled={writeDisabled || !canHumanApprove} className="w-full">
                   Approve & continue
                 </Button>
@@ -961,6 +1130,12 @@ export function DecisionConsole() {
               </Alert>
             ) : null}
 
+            {unsignedXdr && (
+              <p className="text-sm">
+                {quoteExpired ? "Quote expired. Rebuild the payment before signing." :
+                  `Quote expires in ${formatRemainingQuoteTime(quoteRemaining)}`}
+              </p>
+            )}
             <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
               <Button
                 variant="outline"
@@ -969,17 +1144,17 @@ export function DecisionConsole() {
                 className="w-full gap-2 sm:w-auto"
               >
                 {preparingXdr ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : null}
-                {preparingXdr ? "Preparing XDR..." : "Prepare XDR"}
+                {preparingXdr ? "Preparing XDR..." : quoteExpired ? "Rebuild payment" : "Prepare XDR"}
               </Button>
               {signError && unsignedXdr ? (
-                <Button onClick={signWithFreighter} disabled={writeDisabled} className="w-full gap-2 sm:w-auto">
+                <Button onClick={signWithFreighter} disabled={writeDisabled || quoteExpired} className="w-full gap-2 sm:w-auto">
                   {signing || loading ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : <RefreshCcw aria-hidden="true" className="h-4 w-4" />}
                   {signing ? "Waiting for Freighter..." : "Retry sign"}
                 </Button>
               ) : (
                 <Button
                   onClick={() => (signedXdrInput.trim() && signedXdrInput.trim() !== unsignedXdr.trim() ? submitSignedXdr() : signWithFreighter())}
-                  disabled={writeDisabled || (!signedXdrInput.trim() && !unsignedXdr)}
+                  disabled={writeDisabled || quoteExpired || (!signedXdrInput.trim() && !unsignedXdr)}
                   className="w-full gap-2 sm:w-auto"
                 >
                   {signing || loading ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : null}

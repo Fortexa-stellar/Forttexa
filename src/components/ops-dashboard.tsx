@@ -16,6 +16,22 @@ import {
 import { SubmitLeasePanel } from "@/components/submit-lease-panel";
 import type { MetricsSnapshot, OpsCounters } from "@/lib/observability/metrics";
 import type { MigrationReport } from "@/lib/readiness/migration-report";
+import {
+  ANALYZER_AVAILABILITY_WINDOWS,
+  DEFAULT_ANALYZER_AVAILABILITY_WINDOW,
+  type AnalyzerAvailabilitySummary,
+} from "@/lib/ops/analyzer-availability";
+
+type AnalyzerAvailabilityResponse = {
+  summary?: AnalyzerAvailabilitySummary;
+  error?: string;
+};
+
+function formatWindowLabel(minutes: number) {
+  if (minutes < 60) return `${minutes} min`;
+  if (minutes < 1440) return `${minutes / 60} h`;
+  return `${minutes / 1440} d`;
+}
 
 type BlocklistHealth = {
   configured: boolean;
@@ -53,7 +69,10 @@ type IntegrityResponse = {
   timestamp: string;
 };
 
-type MetricsResponse = Omit<MetricsSnapshot, "timestamp"> & { timestamp?: string | null };
+type MetricsResponse = Omit<MetricsSnapshot, "timestamp" | "storage"> & {
+  timestamp?: string | null;
+  storage?: MetricsSnapshot["storage"];
+};
 
 type MigrationReportResponse = {
   ok?: boolean;
@@ -98,6 +117,10 @@ function readCounters(snapshot: MetricsResponse | null): OpsCounters {
 
 function formatPct(value: number) {
   return `${(value * 100).toFixed(2)}%`;
+}
+
+function formatDuration(value: number | null) {
+  return value === null ? "—" : `${value.toFixed(1)} ms`;
 }
 
 function formatShortTime(iso: string) {
@@ -179,6 +202,46 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
     key: "errorRate",
     ascending: false,
   });
+
+  // Analyzer availability state appended after existing hooks so hook slots stay stable.
+  const [analyzerSummary, setAnalyzerSummary] = useState<AnalyzerAvailabilitySummary | null>(null);
+  const [analyzerError, setAnalyzerError] = useState<string | null>(null);
+  const [analyzerLoading, setAnalyzerLoading] = useState(true);
+  const [analyzerWindow, setAnalyzerWindow] = useState<number>(
+    DEFAULT_ANALYZER_AVAILABILITY_WINDOW,
+  );
+
+  async function loadAnalyzerAvailability(windowMinutes: number) {
+    setAnalyzerLoading(true);
+    try {
+      const response = await fetch(`/api/audit/analyzer-availability?window=${windowMinutes}`, {
+        cache: "no-store",
+      });
+      if (response.status === 403) {
+        throw new Error("Operator role required to view analyzer availability.");
+      }
+      if (!response.ok) {
+        throw new Error("Failed to load analyzer availability.");
+      }
+      const payload = (await response.json().catch(() => ({}))) as AnalyzerAvailabilityResponse;
+      if (!payload.summary) {
+        throw new Error(payload.error ?? "Failed to load analyzer availability.");
+      }
+      setAnalyzerSummary(payload.summary);
+      setAnalyzerError(null);
+    } catch (loadError) {
+      setAnalyzerError(
+        loadError instanceof Error ? loadError.message : "Failed to load analyzer availability.",
+      );
+    } finally {
+      setAnalyzerLoading(false);
+    }
+  }
+
+  function handleAnalyzerWindowChange(nextWindow: number) {
+    setAnalyzerWindow(nextWindow);
+    void loadAnalyzerAvailability(nextWindow);
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -357,6 +420,8 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
     void loadCore();
     void loadIntegrity();
     void loadMigrations();
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- initial analyzer summary fetch on mount
+    void loadAnalyzerAvailability(DEFAULT_ANALYZER_AVAILABILITY_WINDOW);
     const interval = window.setInterval(() => {
       void loadCore();
       void loadIntegrity();
@@ -450,6 +515,100 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
       </section>
 
       <SubmitLeasePanel />
+
+      <div className="space-y-3" data-testid="ops-analyzer-availability">
+        <Card>
+          <CardHeader>
+            <CardTitle>Analyzer availability</CardTitle>
+            <CardDescription>
+              Recent decisions grouped into equal time buckets. Aggregate counts only — no entry or
+              account identifiers.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-2 text-sm text-[hsl(var(--muted-foreground))]">
+                Window
+                <select
+                  value={analyzerWindow}
+                  disabled={analyzerLoading}
+                  data-testid="analyzer-window-select"
+                  onChange={(event) => handleAnalyzerWindowChange(Number(event.target.value))}
+                  className="rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] px-2 py-1 text-sm"
+                >
+                  {ANALYZER_AVAILABILITY_WINDOWS.map((minutes) => (
+                    <option key={minutes} value={minutes}>
+                      {formatWindowLabel(minutes)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="button"
+                onClick={() => void loadAnalyzerAvailability(analyzerWindow)}
+                disabled={analyzerLoading}
+                data-testid="analyzer-retry"
+                className="rounded-md border border-[hsl(var(--border))] px-3 py-1 text-sm disabled:opacity-50"
+              >
+                {analyzerLoading ? "Refreshing..." : "Retry"}
+              </button>
+            </div>
+
+            {analyzerError ? (
+              <p role="alert" className="text-sm text-red-300" data-testid="analyzer-error">
+                {analyzerError}
+              </p>
+            ) : null}
+
+            {analyzerSummary ? (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm" data-testid="analyzer-availability-table">
+                  <thead>
+                    <tr className="text-xs uppercase tracking-wider text-[hsl(var(--muted-foreground))]">
+                      <th className="py-1 pr-3">Bucket</th>
+                      <th className="py-1 pr-3">Healthy</th>
+                      <th className="py-1 pr-3">Degraded</th>
+                      <th className="py-1 pr-3">Unknown</th>
+                      <th className="py-1 pr-3">Total</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {analyzerSummary.buckets.map((bucket, index) => (
+                      <tr
+                        key={bucket.start}
+                        data-testid={`analyzer-bucket-${index}`}
+                        className="border-t border-[hsl(var(--border))]"
+                      >
+                        <td className="py-1 pr-3 font-mono text-xs">
+                          {formatShortTime(bucket.start)} – {formatShortTime(bucket.end)}
+                        </td>
+                        <td className="py-1 pr-3">{bucket.healthy}</td>
+                        <td className="py-1 pr-3">{bucket.degraded}</td>
+                        <td className="py-1 pr-3">{bucket.unknown}</td>
+                        <td className="py-1 pr-3">{bucket.total}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="border-t border-[hsl(var(--border))] font-semibold">
+                      <td className="py-1 pr-3">Total</td>
+                      <td className="py-1 pr-3">{analyzerSummary.totals.healthy}</td>
+                      <td className="py-1 pr-3">{analyzerSummary.totals.degraded}</td>
+                      <td className="py-1 pr-3">{analyzerSummary.totals.unknown}</td>
+                      <td className="py-1 pr-3">{analyzerSummary.totals.total}</td>
+                    </tr>
+                  </tfoot>
+                </table>
+                <p className="mt-2 text-xs text-[hsl(var(--muted-foreground))]">
+                  Empty buckets are shown explicitly with zero counts.
+                </p>
+              </div>
+            ) : analyzerLoading ? (
+              <p className="text-sm text-[hsl(var(--muted-foreground))]">Loading analyzer availability...</p>
+            ) : null}
+          </CardContent>
+        </Card>
+      </div>
 
       <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         <Card>
@@ -607,6 +766,42 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
             ) : (
               <p>Set FORTEXA_BLOCKLIST_URL to enable threat-intel feed.</p>
             )}
+          </CardContent>
+        </Card>
+      </section>
+
+      <section aria-label="Persistence latency" data-testid="ops-storage-metrics">
+        <Card>
+          <CardHeader>
+            <CardTitle>Persistence latency</CardTitle>
+            <CardDescription>Bounded audit and policy read/write samples for this process</CardDescription>
+          </CardHeader>
+          <CardContent className="grid gap-4 md:grid-cols-2">
+            {(metrics?.storage?.stores ?? []).map(({ store, operations }) => (
+              <div key={store} className="rounded-lg border border-[hsl(var(--border))] p-3">
+                <h3 className="font-medium capitalize">{store} store</h3>
+                {(["read", "write"] as const).map((operation) => {
+                  const sample = operations[operation];
+                  const buckets = sample.latencyBuckets
+                    .filter((bucket) => bucket.count > 0)
+                    .map((bucket) => `${bucket.label}: ${bucket.count}`)
+                    .join(" · ");
+
+                  return (
+                    <div key={operation} className="mt-3 border-t border-[hsl(var(--border))] pt-3 text-sm">
+                      <p className="font-medium capitalize">{operation}</p>
+                      <p className="text-[hsl(var(--muted-foreground))]">
+                        Range: {formatDuration(sample.minDurationMs)} – {formatDuration(sample.maxDurationMs)}
+                        {" · "}samples: {sample.sampleCount} · failures: {sample.failureCount}
+                      </p>
+                      <p className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
+                        {buckets || "No latency samples yet."}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
           </CardContent>
         </Card>
       </section>

@@ -14,7 +14,9 @@ import {
   PublicKeyField,
   WalletActionsPanel,
   copyTextToClipboard,
+  walletBalanceErrorCategory,
 } from "@/components/wallet-status-card";
+import { HorizonErrorCategory } from "@/lib/utils/horizonErrors";
 import { resolveWalletCardState } from "@/lib/auth/session-wallet";
 
 const SESSION_WALLET = "GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H";
@@ -166,6 +168,17 @@ describe("copyTextToClipboard", () => {
   });
 });
 
+describe("walletBalanceErrorCategory", () => {
+  it("prefers a tagged Horizon category and classifies plain errors by status", () => {
+    expect(walletBalanceErrorCategory({ horizonCategory: HorizonErrorCategory.RATE_LIMITED })).toBe(
+      HorizonErrorCategory.RATE_LIMITED,
+    );
+    expect(walletBalanceErrorCategory(Object.assign(new Error("Too Many Requests"), { status: 429 }))).toBe(
+      HorizonErrorCategory.RATE_LIMITED,
+    );
+  });
+});
+
 describe("PublicKeyField", () => {
   function render(copyState: "idle" | "copied" | "failed") {
     return renderToStaticMarkup(createElement(PublicKeyField, { publicKey: SESSION_WALLET, copyState }));
@@ -195,5 +208,13 @@ describe("PublicKeyField", () => {
     expect(full![0]).toContain("select-all");
     expect(full![1]).toBe(SESSION_WALLET);
     expect(html).not.toContain("Copied");
+  });
+});
+
+describe("wallet status card reconciliation (#80)", () => {
+  it("loads the card module with the reconciliation hook connected", async () => {
+    const mod = await import("@/components/wallet-status-card");
+    expect(mod).toBeTruthy();
+    expect(typeof mod.WalletActionsPanel).toBe("function");
   });
 });

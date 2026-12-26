@@ -1,4 +1,9 @@
 import { redactMetricText } from "@/lib/observability/redact";
+import {
+  getStorageMetricsSnapshot,
+  resetStorageMetrics,
+  STORAGE_LATENCY_BUCKET_LIMITS_MS,
+} from "@/lib/observability/storage-metrics";
 
 type MetricKey = `${string}:${string}`;
 
@@ -121,6 +126,9 @@ export const ALLOWED_METRIC_NAMES: ReadonlySet<string> = new Set<string>([
   "fortexa_decisions_denied_total",
   "fortexa_rate_limit_rejections_total",
   "fortexa_stellar_submit_failures_total",
+  "fortexa_storage_operations_total",
+  "fortexa_storage_operation_failures_total",
+  "fortexa_storage_operation_duration_ms_bucket",
 ]);
 
 /**
@@ -133,6 +141,9 @@ export const ALLOWED_LABEL_KEYS: ReadonlySet<string> = new Set<string>([
   "method",
   "outcome",
   "result",
+  "store",
+  "operation",
+  "le",
 ]);
 
 export function isAllowedMetricName(name: string): boolean {
@@ -411,6 +422,7 @@ export function getMetricsSnapshot(now?: number | Date | string | (() => number 
     counters: getOpsCounters(),
     routes: byRoute,
     recent,
+    storage: getStorageMetricsSnapshot(),
   };
 }
 
@@ -468,6 +480,17 @@ export function toPrometheusText() {
     );
   }
 
+  push(renderHelpLine("fortexa_request_errors_total", "Total API errors by route/method"));
+  push(renderTypeLine("fortexa_request_errors_total", "counter"));
+  push(renderHelpLine("fortexa_request_duration_ms_p95", "P95 request duration in milliseconds"));
+  push(renderTypeLine("fortexa_request_duration_ms_p95", "gauge"));
+  for (const route of snapshot.routes) {
+    push(
+      renderMetricLine("fortexa_request_errors_total", { route: route.route, method: route.method }, route.errorCount),
+      renderMetricLine("fortexa_request_duration_ms_p95", { route: route.route, method: route.method }, route.p95DurationMs),
+    );
+  }
+
   // Rolled-up enforcement counters. These are always emitted (zero-initialised) so
   // alerting rules and Grafana panels stay valid on a freshly started process, and
   // so the scrape reports exactly the numbers the ops dashboard renders.
@@ -499,6 +522,34 @@ export function toPrometheusText() {
     push(renderMetricLine("fortexa_stellar_submit_results_total", { result }, count));
   }
 
+  lines.push("# HELP fortexa_storage_operations_total Total audited and policy storage operations");
+  lines.push("# TYPE fortexa_storage_operations_total counter");
+  lines.push("# HELP fortexa_storage_operation_failures_total Failed audited and policy storage operations");
+  lines.push("# TYPE fortexa_storage_operation_failures_total counter");
+  lines.push("# HELP fortexa_storage_operation_duration_ms_bucket Storage operation latency histogram");
+  lines.push("# TYPE fortexa_storage_operation_duration_ms_bucket histogram");
+
+  for (const { store, operations } of snapshot.storage.stores) {
+    for (const operation of ["read", "write"] as const) {
+      const aggregate = operations[operation];
+      push(
+        renderMetricLine("fortexa_storage_operations_total", { store, operation }, aggregate.sampleCount),
+        renderMetricLine("fortexa_storage_operation_failures_total", { store, operation }, aggregate.failureCount),
+      );
+
+      let cumulativeCount = 0;
+      aggregate.latencyBuckets.forEach((bucket, index) => {
+        cumulativeCount += bucket.count;
+        const limit = STORAGE_LATENCY_BUCKET_LIMITS_MS[index];
+        push(renderMetricLine(
+          "fortexa_storage_operation_duration_ms_bucket",
+          { store, operation, le: limit === undefined ? "+Inf" : String(limit) },
+          cumulativeCount,
+        ));
+      });
+    }
+  }
+
   return `${lines.join("\n")}\n`;
 }
 
@@ -525,6 +576,7 @@ export function resetMetrics() {
   decisionOutcomeCounts.clear();
   stellarSubmitResultCounts.clear();
   rateLimitRejections = 0;
+  resetStorageMetrics();
 }
 
 export function recordRateLimitRejection() {
